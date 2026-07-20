@@ -45,6 +45,13 @@ const (
 	AttributeRDMACapable   = DriverName + "/rdmaCapable"
 	AttributeInterfaceName = DriverName + "/interfaceName"
 
+	// AttributeVdpaType is the vDPA management type of the VF ("vhost" or "virtio").
+	// It is only published when the VF exposes a vDPA device.
+	AttributeVdpaType = DriverName + "/vdpaType"
+	// AttributePKey is the InfiniBand partition key of the VF.
+	// It is only published for InfiniBand links.
+	AttributePKey = DriverName + "/pKey"
+
 	// Administrators can publish both attributes to select an existing NAD for the device.
 	AttributeNetAttachDefName      = DriverName + "/netAttachDefName"
 	AttributeNetAttachDefNamespace = DriverName + "/netAttachDefNamespace"
@@ -77,6 +84,10 @@ const (
 
 	// RDMA device constants
 	SysClassInfiniband = "/sys/class/infiniband"
+
+	// vDPA type constants (as reported via the vdpa device's bound driver)
+	VdpaTypeVhost  = "vhost"
+	VdpaTypeVirtio = "virtio"
 )
 
 // Multus annotations on NADs and Pods.
