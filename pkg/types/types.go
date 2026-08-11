@@ -164,6 +164,12 @@ type PreparedDevice struct {
 	OriginalDriver     string // Store original driver for restoration during unprepare
 	// ShareID is nil for an unshared device; omitempty keeps old checkpoints verifiable.
 	ShareID *string `json:",omitempty"`
+	// NativeVFAttributesOwned records that this prepared device owns native VF
+	// attributes, independent of the configuration mode used after a restart.
+	NativeVFAttributesOwned bool `json:"nativeVFAttributesOwned,omitempty"`
+	// OriginalDriverKnown distinguishes an empty original driver from missing
+	// cleanup metadata in a pending prepare transaction.
+	OriginalDriverKnown bool `json:"originalDriverKnown,omitempty"`
 }
 
 // AllocatedDeviceStatus returns the device's entry for ResourceClaim.status.devices.
@@ -218,14 +224,16 @@ type Checkpoint struct {
 }
 
 type CheckpointV1 struct {
-	PreparedClaimsByPodUID PreparedClaimsByPodUID `json:"preparedClaimsByPodUID,omitempty"`
+	PreparedClaimsByPodUID          PreparedClaimsByPodUID   `json:"preparedClaimsByPodUID,omitempty"`
+	PendingPreparedDevicesByClaimID PreparedDevicesByClaimID `json:"pendingPreparedDevicesByClaimID,omitempty"`
 }
 
 func NewCheckpoint() *Checkpoint {
 	pc := &Checkpoint{
 		Checksum: 0,
 		V1: &CheckpointV1{
-			PreparedClaimsByPodUID: make(PreparedClaimsByPodUID),
+			PreparedClaimsByPodUID:          make(PreparedClaimsByPodUID),
+			PendingPreparedDevicesByClaimID: make(PreparedDevicesByClaimID),
 		},
 	}
 	return pc
