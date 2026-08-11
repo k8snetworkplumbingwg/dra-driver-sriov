@@ -189,6 +189,9 @@ type PreparedDevice struct {
 	// ShareID is nil for an unshared device; omitempty keeps old checkpoints verifiable.
 	ShareID       *string        `json:",omitempty"`
 	MultusNetwork *MultusNetwork `json:",omitempty"`
+	// NativeVFAttributesOwned records that this prepared device owns native VF
+	// attributes, independent of the configuration mode used after a restart.
+	NativeVFAttributesOwned bool `json:"nativeVFAttributesOwned,omitempty"`
 }
 
 // AllocatedDeviceStatus returns the device's entry for ResourceClaim.status.devices.
