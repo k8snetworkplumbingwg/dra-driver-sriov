@@ -85,6 +85,8 @@ var _ = Describe("Consts", func() {
 				consts.AttributeRDMACapable,
 				consts.AttributeVdpaType,
 				consts.AttributePKey,
+				consts.AttributeRepresentor,
+				consts.AttributePhysPortName,
 				consts.AttributeNUMANode,
 			}
 
