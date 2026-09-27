@@ -826,7 +826,6 @@ func (s *Manager) unprepareDevices(preparedDevices drasriovtypes.PreparedDevices
 		if preparedDevice.NativeVFAttributesOwned {
 			if err := resetVFAttributes(logger, preparedDevice); err != nil {
 				logger.Error(err, "Failed to reset native VF attributes", "device", preparedDevice.PciAddress)
-				errs = append(errs, err)
 			}
 		} else if preparedDevice.Config.VF != nil {
 			logger.V(2).Info("Skipping VF attribute reset because native attributes are not owned", "device", preparedDevice.PciAddress)
