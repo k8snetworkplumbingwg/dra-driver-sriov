@@ -23,6 +23,7 @@ type Flags struct {
 	ConfigurationMode             string
 	EnableDeviceMetadata          bool
 	PrepareStatusTimeout          time.Duration
+	DeviceRescanInterval          time.Duration
 }
 
 type Config struct {
