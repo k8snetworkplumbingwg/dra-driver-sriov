@@ -347,11 +347,15 @@ func (h *Host) GetLinkType(pciAddr string) (string, error) {
 
 // GetVdpaType returns the vDPA management type for the VF identified by pciAddr.
 // A vDPA device is exposed as a child device under the VF's PCI sysfs directory
-// (/sys/bus/pci/devices/<pci>/vdpaN); the driver bound to it determines the type:
+// (/sys/bus/pci/devices/<pci>/<name>); the driver bound to it determines the type:
 //   - vhost_vdpa  -> "vhost"
 //   - virtio_vdpa -> "virtio"
 //
-// It returns "" when the VF exposes no vDPA device or the bound driver is unknown.
+// The child is found by its driver, not its name: vdpaN is only the default,
+// "vdpa dev add name <name>" picks any other. Entries bound to other drivers
+// (physfn, auxiliary devices) are skipped.
+//
+// It returns "" when the VF exposes no vDPA device bound to a known driver.
 func (h *Host) GetVdpaType(pciAddr string) string {
 	devDir := buildSysBusPciPath(pciAddr, "")
 	entries, err := os.ReadDir(devDir)
@@ -360,11 +364,7 @@ func (h *Host) GetVdpaType(pciAddr string) string {
 		return ""
 	}
 	for _, entry := range entries {
-		if !strings.HasPrefix(entry.Name(), "vdpa") {
-			continue
-		}
-		driverLink := filepath.Join(devDir, entry.Name(), "driver")
-		target, err := os.Readlink(driverLink)
+		target, err := os.Readlink(filepath.Join(devDir, entry.Name(), "driver"))
 		if err != nil {
 			continue
 		}
@@ -373,9 +373,6 @@ func (h *Host) GetVdpaType(pciAddr string) string {
 			return consts.VdpaTypeVhost
 		case "virtio_vdpa":
 			return consts.VdpaTypeVirtio
-		default:
-			h.log.V(4).Info("unknown vdpa driver, ignoring", "pciAddr", pciAddr, "driver", filepath.Base(target))
-			return ""
 		}
 	}
 	return ""
