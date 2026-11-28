@@ -341,6 +341,34 @@ var _ = Describe("Host", func() {
 				Expect(h.GetVdpaType("0000:01:00.1")).To(Equal(consts.VdpaTypeVirtio))
 			})
 
+			It("should detect a vdpa device with a caller-chosen name by its driver", func() {
+				fs.Dirs = []string{
+					"sys/bus/pci/devices/0000:01:00.1",
+					"sys/bus/pci/devices/0000:01:00.1/foo",
+				}
+				fs.Symlinks = map[string]string{
+					"sys/bus/pci/devices/0000:01:00.1/foo/driver": "../../../../../bus/vdpa/drivers/vhost_vdpa",
+				}
+				tearDown = fs.Use()
+
+				Expect(h.GetVdpaType("0000:01:00.1")).To(Equal(consts.VdpaTypeVhost))
+			})
+
+			It("should skip children bound to non-vdpa drivers", func() {
+				fs.Dirs = []string{
+					"sys/bus/pci/devices/0000:01:00.1",
+					"sys/bus/pci/devices/0000:01:00.1/physfn",
+					"sys/bus/pci/devices/0000:01:00.1/vdpa0",
+				}
+				fs.Symlinks = map[string]string{
+					"sys/bus/pci/devices/0000:01:00.1/physfn/driver": "../../../../../bus/pci/drivers/mlx5_core",
+					"sys/bus/pci/devices/0000:01:00.1/vdpa0/driver":  "../../../../../bus/vdpa/drivers/virtio_vdpa",
+				}
+				tearDown = fs.Use()
+
+				Expect(h.GetVdpaType("0000:01:00.1")).To(Equal(consts.VdpaTypeVirtio))
+			})
+
 			It("should return empty string when the vdpa device has no bound driver", func() {
 				fs.Dirs = []string{
 					"sys/bus/pci/devices/0000:01:00.1",
