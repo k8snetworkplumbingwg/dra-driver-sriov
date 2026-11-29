@@ -59,6 +59,7 @@ var _ = Describe("PrepareResourceClaims status write", func() {
 	newClaim := func(name, device string) *resourceapi.ResourceClaim {
 		return &resourceapi.ResourceClaim{
 			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace, UID: k8stypes.UID(name + "-uid")},
+			Spec:       resourceapi.ResourceClaimSpec{Devices: resourceapi.DeviceClaim{Requests: []resourceapi.DeviceRequest{{Name: "vf", Exactly: &resourceapi.ExactDeviceRequest{DeviceClassName: "blue"}}}}},
 			Status: resourceapi.ResourceClaimStatus{
 				Allocation: &resourceapi.AllocationResult{
 					Devices: resourceapi.DeviceAllocationResult{
