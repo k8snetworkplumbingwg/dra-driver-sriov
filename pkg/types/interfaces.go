@@ -21,6 +21,8 @@ type MetadataUpdater interface {
 
 // DeviceStore is the part of the pod manager the NRI plugin uses.
 type DeviceStore interface {
+	GetClaimsByPodUID(podUID k8stypes.UID) PreparedDevicesByClaimID
+	ClaimProvenance(podUID, claimID k8stypes.UID) (PreparedClaimMeta, bool)
 	GetDevicesByPodUID(podUID k8stypes.UID) (PreparedDevices, bool)
 	UpdatePreparedDeviceNetworkData(device *PreparedDevice, networkData *resourceapi.NetworkDeviceData, seq uint64) error
 }
