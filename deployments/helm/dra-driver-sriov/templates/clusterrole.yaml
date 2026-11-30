@@ -22,7 +22,12 @@ rules:
   verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
 - apiGroups: ["k8s.cni.cncf.io"]
   resources: ["network-attachment-definitions"]
-  verbs: ["get"]
+  verbs: ["get"{{ if .Values.kubeletPlugin.multusAutoAttach }}, "list", "create", "delete"{{ end }}]
+{{- if .Values.kubeletPlugin.multusAutoAttach }}
+- apiGroups: [""]
+  resources: ["pods"]
+  verbs: ["get", "patch"]
+{{- end }}
 - apiGroups: ["sriovnetwork.k8snetworkplumbingwg.io"]
   resources: ["sriovresourcepolicies"]
   verbs: ["get", "list", "watch"]

@@ -28,7 +28,7 @@ Deploy a kcli-based virtual Kubernetes cluster with SR-IOV VFs and the DRA drive
 
 Environment:
   NUM_OF_WORKERS     Worker count (default: 2; use 0 or --single-node for single-node).
-  DRA_DRIVER_MODE        STANDALONE (default) or MULTUS.
+  DRA_DRIVER_MODE        STANDALONE (default) or MULTUS with automatic attachment.
   GPU_PUBLISH_PCIE_ROOT  Helm gpuPublishPCIeRoot / plugin GPU_PUBLISH_PCIE_ROOT (true/false; default true).
   PCIE_ROOTS             Comma-separated PCIe roots for fake GPUs (default: discover from SR-IOV ResourceSlices).
   CLUSTER_NAME           Cluster name (default: dra).
@@ -253,7 +253,8 @@ After=network.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/bash -c "ethtool --offload  eth1  rx off  tx off && ethtool -K eth1 gso off"
+ExecStartPre=/usr/bin/bash -c "for i in {1..30}; do ip link show eth1 >/dev/null 2>&1 && exit 0; sleep 1; done; exit 1"
+ExecStart=/usr/bin/bash -c "ethtool --offload eth1 rx off tx off && ethtool -K eth1 gso off"
 StandardOutput=journal+console
 StandardError=journal+console
 
@@ -544,12 +545,18 @@ build_and_push_driver_image() {
 }
 
 deploy_dra_driver() {
+  local multus_auto_attach=false
+  if [[ "$DRA_DRIVER_MODE" == MULTUS ]]; then
+    multus_auto_attach=true
+  fi
+
   set +e
   make helm
   set -e
   "${root}/bin/helm" upgrade -i dra-driver-sriov deployments/helm/dra-driver-sriov/ \
     --namespace dra-driver-sriov --create-namespace \
     --set "kubeletPlugin.configurationMode=${DRA_DRIVER_MODE}" \
+    --set "kubeletPlugin.multusAutoAttach=${multus_auto_attach}" \
     --set "image.repository=${SRIOV_DRIVER_IMAGE}"
 }
 
