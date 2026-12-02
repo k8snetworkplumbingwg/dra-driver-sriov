@@ -78,6 +78,19 @@ var _ = Describe("Multus network mappings", func() {
 		_, err = m.resolveMultusNetwork(ctx, "tenant", vf, cfg, resource, pci)
 		Expect(err).To(MatchError(ContainSubstring("enabled")))
 	})
+	It("keeps a legacy unqualified class NAD usable without Multus resource attributes", func(ctx SpecContext) {
+		vf.Attributes = nil
+		cfg.NetAttachDefName = "standalone-network"
+		for _, driver := range []string{"default", "vfio-pci"} {
+			cfg.Driver = driver
+			network, err := m.resolveMultusNetwork(ctx, "tenant", vf, cfg, "", "")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(network).To(BeNil())
+		}
+		cfg.RequireAutoAttach = true
+		_, err := m.resolveMultusNetwork(ctx, "tenant", vf, cfg, "", "")
+		Expect(err).To(MatchError(ContainSubstring("resourceName and deviceID")))
+	})
 	It("rejects userspace bindings for a managed VF", func(ctx SpecContext) {
 		for _, driver := range []string{"vfio-pci", "igb_uio", "uio_pci_generic"} {
 			cfg.Driver = driver
@@ -124,6 +137,20 @@ var _ = Describe("Multus network mappings", func() {
 			Expect(got.NetAttachDefName).To(Equal("rail"))
 			Expect(got.IfName).To(Equal("net2"))
 		}
+		// A legacy VFIO claim can repeat the NAD named by its class.
+		claim.NetAttachDefName, claim.Driver = "rail", "vfio-pci"
+		alloc := []resourceapi.DeviceAllocationConfiguration{
+			params(resourceapi.AllocationConfigSourceClass, []string{"nic"}, class),
+			params(resourceapi.AllocationConfigSourceClaim, nil, claim),
+		}
+		configs, err := getMapOfOpaqueDeviceConfigForDevice(configapi.Decoder, alloc, true, results)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(configs["nic/first"].NetAttachDefName).To(Equal("rail"))
+		Expect(configs["nic/first"].Driver).To(Equal("vfio-pci"))
+		claim.NetAttachDefNamespace = "untrusted"
+		alloc[1] = params(resourceapi.AllocationConfigSourceClaim, nil, claim)
+		_, err = getMapOfOpaqueDeviceConfigForDevice(configapi.Decoder, alloc, true, results)
+		Expect(err).To(MatchError(ContainSubstring("DeviceClass")))
 		for _, restricted := range []configapi.VfConfig{{NetAttachDefName: "other"}, {NetAttachDefNamespace: "other"}, {RequireAutoAttach: true}} {
 			restricted.TypeMeta = claim.TypeMeta
 			_, err := getMapOfOpaqueDeviceConfigForDevice(configapi.Decoder, []resourceapi.DeviceAllocationConfiguration{params(resourceapi.AllocationConfigSourceClaim, nil, &restricted)}, true, results)

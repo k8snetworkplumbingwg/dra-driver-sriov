@@ -31,6 +31,11 @@ func (s *Manager) resolveMultusNetwork(ctx context.Context, namespace string, de
 	}
 	name, hasName := device.Attributes[consts.AttributeNetAttachDefName]
 	ns, hasNamespace := device.Attributes[consts.AttributeNetAttachDefNamespace]
+	// Standalone and VFIO classes may carry a local NAD name on VFs outside Multus.
+	_, hasResource := device.Attributes[consts.AttributeMultusResourceName]
+	if !config.RequireAutoAttach && config.NetAttachDefNamespace == "" && !hasName && !hasNamespace && !hasResource && resourceName == "" {
+		return nil, nil
+	}
 	if hasName || hasNamespace {
 		if name.StringValue == nil || *name.StringValue == "" || ns.StringValue == nil || *ns.StringValue == "" {
 			return nil, fmt.Errorf("device attributes must specify both a non-empty NAD name and namespace")

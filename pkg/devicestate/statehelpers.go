@@ -74,24 +74,30 @@ func getMapOfOpaqueDeviceConfigForDevice(
 		if !ok {
 			return nil, fmt.Errorf("decoded config is not a VfConfig")
 		}
-		if config.Source == resourceapi.AllocationConfigSourceClaim && (vfConfig.RequireAutoAttach ||
-			(autoAttach && (vfConfig.NetAttachDefName != "" || vfConfig.NetAttachDefNamespace != ""))) {
-			return nil, fmt.Errorf("automatic network selection must come from a DeviceClass or device attributes")
+		if config.Source == resourceapi.AllocationConfigSourceClaim && vfConfig.RequireAutoAttach {
+			return nil, fmt.Errorf("requireAutoAttach must come from a DeviceClass")
 		}
 		requests := sets.New(config.Requests...)
-		if len(config.Requests) == 0 {
-			requests.Insert("")
-		}
-		// Apply wildcard and parent-request configurations before more specific overrides.
-		for _, result := range results {
-			if result.Driver == consts.DriverName && (len(config.Requests) == 0 || slices.Contains(config.Requests, resourceclaim.BaseRequestRef(result.Request))) {
-				requests.Insert(result.Request)
+		if len(results) > 0 {
+			requests = sets.New[string]()
+			for _, result := range results {
+				if result.Driver == consts.DriverName && (len(config.Requests) == 0 || slices.Contains(config.Requests, result.Request) || slices.Contains(config.Requests, resourceclaim.BaseRequestRef(result.Request))) {
+					requests.Insert(result.Request)
+				}
 			}
+		} else if len(requests) == 0 {
+			requests.Insert("")
 		}
 		for request := range requests {
 			resultConfig, found := resultConfigs[request]
 			if !found {
 				resultConfig = configapi.DefaultVfConfig()
+			}
+			// Legacy claims may repeat the class reference. Only the class can choose the network.
+			if autoAttach && config.Source == resourceapi.AllocationConfigSourceClaim &&
+				((vfConfig.NetAttachDefName != "" && vfConfig.NetAttachDefName != resultConfig.NetAttachDefName) ||
+					(vfConfig.NetAttachDefNamespace != "" && vfConfig.NetAttachDefNamespace != resultConfig.NetAttachDefNamespace)) {
+				return nil, fmt.Errorf("automatic network selection must come from a DeviceClass or device attributes")
 			}
 			resultConfig.Override(vfConfig)
 			resultConfigs[request] = resultConfig
