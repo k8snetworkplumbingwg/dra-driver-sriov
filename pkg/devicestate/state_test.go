@@ -254,19 +254,19 @@ var _ = Describe("Manager", Serial, func() {
 				&drasriovtypes.PreparedDevice{
 					PciAddress: "0000:01:00.1",
 					Config: &configapi.VfConfig{
-						VF: &configapi.VFLinkConfig{Trust: ptr.To(true)},
+						VF: &configapi.VFLinkConfig{Trust: new(true)},
 					},
 					NativeVFAttributesOwned: true,
-					OriginalVFConfig:        &configapi.VFLinkConfig{Trust: ptr.To(false)},
+					OriginalVFConfig:        &configapi.VFLinkConfig{Trust: new(false)},
 					DeviceAttributes: map[string]resourceapi.DeviceAttribute{
-						consts.AttributePfPciAddress: {StringValue: ptr.To("0000:01:00.0")},
-						consts.AttributeVFID:         {IntValue: ptr.To(int64(3))},
+						consts.AttributePfPciAddress: {StringValue: new("0000:01:00.0")},
+						consts.AttributeVFID:         {IntValue: new(int64(3))},
 					},
 				},
 			}
 
 			mockHost.EXPECT().TryGetPFInterfaceName("0000:01:00.0").Return("eth0")
-			mockHost.EXPECT().ResetVF("eth0", ptr.To(3), &configapi.VFLinkConfig{Trust: ptr.To(false)}).Return(nil)
+			mockHost.EXPECT().ResetVF("eth0", new(3), &configapi.VFLinkConfig{Trust: new(false)}).Return(nil)
 
 			m := &Manager{}
 			err := m.unprepareDevices(preparedDevices)
@@ -279,20 +279,20 @@ var _ = Describe("Manager", Serial, func() {
 					PciAddress: "0000:01:00.1",
 					Config: &configapi.VfConfig{
 						Driver: "vfio-pci",
-						VF:     &configapi.VFLinkConfig{Trust: ptr.To(true)},
+						VF:     &configapi.VFLinkConfig{Trust: new(true)},
 					},
 					OriginalDriver:          "ixgbevf",
 					NativeVFAttributesOwned: true,
-					OriginalVFConfig:        &configapi.VFLinkConfig{Trust: ptr.To(false)},
+					OriginalVFConfig:        &configapi.VFLinkConfig{Trust: new(false)},
 					DeviceAttributes: map[string]resourceapi.DeviceAttribute{
-						consts.AttributePfPciAddress: {StringValue: ptr.To("0000:01:00.0")},
-						consts.AttributeVFID:         {IntValue: ptr.To(int64(3))},
+						consts.AttributePfPciAddress: {StringValue: new("0000:01:00.0")},
+						consts.AttributeVFID:         {IntValue: new(int64(3))},
 					},
 				},
 			}
 
 			mockHost.EXPECT().TryGetPFInterfaceName("0000:01:00.0").Return("eth0")
-			mockHost.EXPECT().ResetVF("eth0", ptr.To(3), &configapi.VFLinkConfig{Trust: ptr.To(false)}).Return(fmt.Errorf("netlink failed"))
+			mockHost.EXPECT().ResetVF("eth0", new(3), &configapi.VFLinkConfig{Trust: new(false)}).Return(fmt.Errorf("netlink failed"))
 			mockHost.EXPECT().RestoreDeviceDriver("0000:01:00.1", "ixgbevf").Return(nil)
 
 			m := &Manager{}
@@ -306,11 +306,11 @@ var _ = Describe("Manager", Serial, func() {
 				&drasriovtypes.PreparedDevice{
 					PciAddress: "0000:01:00.1",
 					Config: &configapi.VfConfig{
-						VF: &configapi.VFLinkConfig{VLAN: ptr.To(100)},
+						VF: &configapi.VFLinkConfig{VLAN: new(100)},
 					},
 					DeviceAttributes: map[string]resourceapi.DeviceAttribute{
-						consts.AttributePfPciAddress: {StringValue: ptr.To("0000:01:00.0")},
-						consts.AttributeVFID:         {IntValue: ptr.To(int64(3))},
+						consts.AttributePfPciAddress: {StringValue: new("0000:01:00.0")},
+						consts.AttributeVFID:         {IntValue: new(int64(3))},
 					},
 				},
 			}
@@ -325,7 +325,7 @@ var _ = Describe("Manager", Serial, func() {
 				&drasriovtypes.PreparedDevice{
 					PciAddress: "0000:01:00.1",
 					Config: &configapi.VfConfig{
-						VF: &configapi.VFLinkConfig{Trust: ptr.To(true)},
+						VF: &configapi.VFLinkConfig{Trust: new(true)},
 					},
 				},
 			}
@@ -1280,15 +1280,20 @@ var _ = Describe("Manager", Serial, func() {
 				"device1": resourceapi.Device{
 					Name: "device1",
 					Attributes: map[resourceapi.QualifiedName]resourceapi.DeviceAttribute{
-						consts.AttributePciAddress:   {StringValue: ptr.To("0000:01:00.1")},
-						consts.AttributePfPciAddress: {StringValue: ptr.To("0000:01:00.0")},
-						consts.AttributeVFID:         {IntValue: ptr.To(int64(3))},
+						consts.AttributePciAddress:   {StringValue: new("0000:01:00.1")},
+						consts.AttributePfPciAddress: {StringValue: new("0000:01:00.0")},
+						consts.AttributeVFID:         {IntValue: new(int64(3))},
 					},
 				},
 			}
 
-			vfLink := &configapi.VFLinkConfig{VLAN: ptr.To(100), Trust: ptr.To(true)}
-			config := &configapi.VfConfig{NetAttachDefName: "test-net", VF: vfLink}
+			vfLink := &configapi.VFLinkConfig{
+				VLAN:      new(100),
+				Qos:       new(1),
+				VlanProto: new(configapi.VlanProto8021q),
+				Trust:     new(true),
+			}
+			config := &configapi.VfConfig{Driver: "netdevice", NetAttachDefName: "test-net", VF: vfLink}
 			claim := &resourceapi.ResourceClaim{
 				ObjectMeta: metav1.ObjectMeta{Name: "test-claim", Namespace: "test-ns", UID: "claim-uid"},
 				Status: resourceapi.ResourceClaimStatus{
@@ -1299,13 +1304,13 @@ var _ = Describe("Manager", Serial, func() {
 
 			mockHost.EXPECT().BindDeviceDriver("0000:01:00.1", config).Return("", nil)
 			mockHost.EXPECT().TryGetPFInterfaceName("0000:01:00.0").Return("eth0")
-			mockHost.EXPECT().ConfigureVF("eth0", ptr.To(3), vfLink).Return(&configapi.VFLinkConfig{Trust: ptr.To(false)}, nil)
+			mockHost.EXPECT().ConfigureVF("eth0", new(3), vfLink).Return(&configapi.VFLinkConfig{Trust: new(false)}, nil)
 
 			ifNameIndex := 0
 			preparedDevice, err := m.applyConfigOnDevice(context.Background(), &ifNameIndex, claim, config, result)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(preparedDevice).NotTo(BeNil())
-			Expect(preparedDevice.OriginalVFConfig).To(Equal(&configapi.VFLinkConfig{Trust: ptr.To(false)}))
+			Expect(preparedDevice.OriginalVFConfig).To(Equal(&configapi.VFLinkConfig{Trust: new(false)}))
 		})
 
 		It("rejects unsupported InfiniBand options before any host operation", func() {
@@ -1313,10 +1318,10 @@ var _ = Describe("Manager", Serial, func() {
 			m.configurationMode = string(consts.ConfigurationModeStandalone)
 			m.allocatable = drasriovtypes.AllocatableDevices{
 				"device1": {Attributes: map[resourceapi.QualifiedName]resourceapi.DeviceAttribute{
-					consts.AttributeLinkType: {StringValue: ptr.To(consts.LinkTypeInfiniband)},
+					consts.AttributeLinkType: {StringValue: new(consts.LinkTypeInfiniband)},
 				}},
 			}
-			config := &configapi.VfConfig{Driver: "netdevice", NetAttachDefName: "test-net", VF: &configapi.VFLinkConfig{Trust: ptr.To(false)}}
+			config := &configapi.VfConfig{Driver: "netdevice", NetAttachDefName: "test-net", VF: &configapi.VFLinkConfig{Trust: new(false)}}
 			result := &resourceapi.DeviceRequestAllocationResult{Device: "device1"}
 			index := 0
 			prepared, err := m.applyConfigOnDevice(context.Background(), &index, &resourceapi.ResourceClaim{}, config, result)
@@ -1347,22 +1352,22 @@ var _ = Describe("Manager", Serial, func() {
 				"device1": resourceapi.Device{
 					Name: "device1",
 					Attributes: map[resourceapi.QualifiedName]resourceapi.DeviceAttribute{
-						consts.AttributePciAddress:   {StringValue: ptr.To("0000:01:00.1")},
-						consts.AttributePfPciAddress: {StringValue: ptr.To("0000:01:00.0")},
-						consts.AttributeVFID:         {IntValue: ptr.To(int64(3))},
+						consts.AttributePciAddress:   {StringValue: new("0000:01:00.1")},
+						consts.AttributePfPciAddress: {StringValue: new("0000:01:00.0")},
+						consts.AttributeVFID:         {IntValue: new(int64(3))},
 					},
 				},
 			}
 
 			vfLink := &configapi.VFLinkConfig{
-				VLAN:      ptr.To(100),
-				Qos:       ptr.To(1),
-				VlanProto: ptr.To(configapi.VlanProto8021q),
-				SpoofChk:  ptr.To(true),
-				Trust:     ptr.To(true),
-				MinTxRate: ptr.To(20),
-				MaxTxRate: ptr.To(200),
-				LinkState: ptr.To(configapi.LinkStateEnable),
+				VLAN:      new(100),
+				Qos:       new(1),
+				VlanProto: new(configapi.VlanProto8021q),
+				SpoofChk:  new(true),
+				Trust:     new(true),
+				MinTxRate: new(20),
+				MaxTxRate: new(200),
+				LinkState: new(configapi.LinkStateEnable),
 			}
 			config := &configapi.VfConfig{NetAttachDefName: "test-net", VF: vfLink}
 			claim := &resourceapi.ResourceClaim{
@@ -1373,7 +1378,7 @@ var _ = Describe("Manager", Serial, func() {
 
 			mockHost.EXPECT().BindDeviceDriver("0000:01:00.1", config).Return("", nil)
 			mockHost.EXPECT().TryGetPFInterfaceName("0000:01:00.0").Return("eth0")
-			mockHost.EXPECT().ConfigureVF("eth0", ptr.To(3), vfLink).Return(&configapi.VFLinkConfig{}, nil)
+			mockHost.EXPECT().ConfigureVF("eth0", new(3), vfLink).Return(&configapi.VFLinkConfig{}, nil)
 
 			ifNameIndex := 0
 			preparedDevice, err := m.applyConfigOnDevice(context.Background(), &ifNameIndex, claim, config, result)
@@ -1403,14 +1408,14 @@ var _ = Describe("Manager", Serial, func() {
 				"device1": resourceapi.Device{
 					Name: "device1",
 					Attributes: map[resourceapi.QualifiedName]resourceapi.DeviceAttribute{
-						consts.AttributePciAddress:   {StringValue: ptr.To("0000:01:00.1")},
-						consts.AttributePfPciAddress: {StringValue: ptr.To("0000:01:00.0")},
-						consts.AttributeVFID:         {IntValue: ptr.To(int64(3))},
+						consts.AttributePciAddress:   {StringValue: new("0000:01:00.1")},
+						consts.AttributePfPciAddress: {StringValue: new("0000:01:00.0")},
+						consts.AttributeVFID:         {IntValue: new(int64(3))},
 					},
 				},
 			}
 
-			vfLink := &configapi.VFLinkConfig{Trust: ptr.To(true)}
+			vfLink := &configapi.VFLinkConfig{Trust: new(true)}
 			config := &configapi.VfConfig{
 				Driver:           "vfio-pci",
 				NetAttachDefName: "test-net",
@@ -1424,10 +1429,10 @@ var _ = Describe("Manager", Serial, func() {
 
 			mockHost.EXPECT().BindDeviceDriver("0000:01:00.1", config).Return("ixgbevf", nil)
 			mockHost.EXPECT().TryGetPFInterfaceName("0000:01:00.0").Return("eth0")
-			originalVF := &configapi.VFLinkConfig{Trust: ptr.To(false)}
-			mockHost.EXPECT().ConfigureVF("eth0", ptr.To(3), vfLink).Return(originalVF, nil)
+			originalVF := &configapi.VFLinkConfig{Trust: new(false)}
+			mockHost.EXPECT().ConfigureVF("eth0", new(3), vfLink).Return(originalVF, nil)
 			mockHost.EXPECT().GetVFIODeviceFile("0000:01:00.1").Return("", "", fmt.Errorf("vfio lookup failed"))
-			mockHost.EXPECT().ResetVF("eth0", ptr.To(3), originalVF).Return(nil)
+			mockHost.EXPECT().ResetVF("eth0", new(3), originalVF).Return(nil)
 			mockHost.EXPECT().RestoreDeviceDriver("0000:01:00.1", "ixgbevf").Return(nil)
 
 			ifNameIndex := 0
@@ -1442,15 +1447,15 @@ var _ = Describe("Manager", Serial, func() {
 					"device1": {
 						Name: "device1",
 						Attributes: map[resourceapi.QualifiedName]resourceapi.DeviceAttribute{
-							consts.AttributePciAddress:   {StringValue: ptr.To("0000:01:00.1")},
-							consts.AttributePfPciAddress: {StringValue: ptr.To("0000:01:00.0")},
-							consts.AttributeVFID:         {IntValue: ptr.To(int64(3))},
+							consts.AttributePciAddress:   {StringValue: new("0000:01:00.1")},
+							consts.AttributePfPciAddress: {StringValue: new("0000:01:00.0")},
+							consts.AttributeVFID:         {IntValue: new(int64(3))},
 						},
 					},
 				},
 				configurationMode: string(consts.ConfigurationModeMultus),
 			}
-			config := &configapi.VfConfig{VF: &configapi.VFLinkConfig{VLAN: ptr.To(100)}}
+			config := &configapi.VfConfig{VF: &configapi.VFLinkConfig{VLAN: new(100)}}
 			claim := &resourceapi.ResourceClaim{
 				ObjectMeta: metav1.ObjectMeta{Name: "test-claim", Namespace: "test-ns", UID: "claim-uid"},
 				Status: resourceapi.ResourceClaimStatus{
@@ -1480,14 +1485,14 @@ var _ = Describe("Manager", Serial, func() {
 				"device1": resourceapi.Device{
 					Name: "device1",
 					Attributes: map[resourceapi.QualifiedName]resourceapi.DeviceAttribute{
-						consts.AttributePciAddress:   {StringValue: ptr.To("0000:01:00.1")},
-						consts.AttributePfPciAddress: {StringValue: ptr.To("0000:01:00.0")},
-						consts.AttributeVFID:         {IntValue: ptr.To(int64(3))},
+						consts.AttributePciAddress:   {StringValue: new("0000:01:00.1")},
+						consts.AttributePfPciAddress: {StringValue: new("0000:01:00.0")},
+						consts.AttributeVFID:         {IntValue: new(int64(3))},
 					},
 				},
 			}
 
-			vfLink := &configapi.VFLinkConfig{VLAN: ptr.To(100)}
+			vfLink := &configapi.VFLinkConfig{Trust: new(true)}
 			config := &configapi.VfConfig{Driver: "vfio-pci", NetAttachDefName: "test-net", VF: vfLink}
 			claim := &resourceapi.ResourceClaim{
 				ObjectMeta: metav1.ObjectMeta{Name: "test-claim", Namespace: "test-ns", UID: "claim-uid"},
@@ -1499,7 +1504,7 @@ var _ = Describe("Manager", Serial, func() {
 
 			mockHost.EXPECT().BindDeviceDriver("0000:01:00.1", config).Return("ixgbevf", nil)
 			mockHost.EXPECT().TryGetPFInterfaceName("0000:01:00.0").Return("eth0")
-			mockHost.EXPECT().ConfigureVF("eth0", ptr.To(3), vfLink).Return(nil, fmt.Errorf("netlink failed"))
+			mockHost.EXPECT().ConfigureVF("eth0", new(3), vfLink).Return(nil, fmt.Errorf("netlink failed"))
 			mockHost.EXPECT().RestoreDeviceDriver("0000:01:00.1", "ixgbevf").Return(nil)
 
 			ifNameIndex := 0
