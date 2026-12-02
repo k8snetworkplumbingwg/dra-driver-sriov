@@ -30,6 +30,8 @@ const (
 	DriverPluginCheckpointFile = "checkpoint.json"
 	MultusAttributePrefix      = "k8s.cni.cncf.io"
 
+	PodResource = "pods"
+
 	AttributePciAddress         = DriverName + "/pciAddress"
 	AttributePFName             = DriverName + "/PFName"
 	AttributeEswitchMode        = DriverName + "/EswitchMode"
@@ -69,6 +71,14 @@ const (
 
 	// RDMA device constants
 	SysClassInfiniband = "/sys/class/infiniband"
+)
+
+// Multus annotations and administrator-published network references.
+const (
+	MultusResourceNameAnnotation   = "k8s.v1.cni.cncf.io/resourceName"
+	MultusNetworksAnnotation       = "k8s.v1.cni.cncf.io/networks"
+	AttributeNetAttachDefName      = DriverName + "/netAttachDefName"
+	AttributeNetAttachDefNamespace = DriverName + "/netAttachDefNamespace"
 )
 
 // Kubernetes standard attributes

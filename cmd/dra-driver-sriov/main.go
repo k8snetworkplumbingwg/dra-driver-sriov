@@ -120,6 +120,12 @@ func newApp() *cli.App {
 			Destination: &flagsOptions.PrepareStatusTimeout,
 			EnvVars:     []string{"PREPARE_STATUS_TIMEOUT"},
 		},
+		&cli.BoolFlag{
+			Name:        "multus-auto-attach",
+			Usage:       "Select existing resource-annotated NADs for allocated VFs in MULTUS mode",
+			Destination: &flagsOptions.MultusAutoAttach,
+			EnvVars:     []string{"MULTUS_AUTO_ATTACH"},
+		},
 	}
 	cliFlags = append(cliFlags, flagsOptions.KubeClientConfig.Flags()...)
 	cliFlags = append(cliFlags, flagsOptions.LoggingConfig.Flags()...)
@@ -160,6 +166,10 @@ func newApp() *cli.App {
 
 // RunPlugin initializes and runs the sriov DRA plugin stack.
 func RunPlugin(ctx context.Context, config *types.Config) error {
+	if config.Flags.MultusAutoAttach &&
+		config.Flags.ConfigurationMode != string(consts.ConfigurationModeMultus) {
+		return fmt.Errorf("multus-auto-attach requires MULTUS configuration mode")
+	}
 	// set the loggers
 	logger := klog.FromContext(ctx)
 	ctrl.SetLogger(logger)

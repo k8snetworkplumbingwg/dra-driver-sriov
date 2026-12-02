@@ -1,0 +1,147 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: dra-multus-bond
+---
+apiVersion: sriovnetwork.k8snetworkplumbingwg.io/v1alpha1
+kind: DeviceAttributes
+metadata:
+  name: auto-attach-bond-attrs
+  namespace: dra-driver-sriov
+  labels:
+    auto-attach-poc: bond
+spec:
+  attributes:
+    k8s.cni.cncf.io/resourceName: {string: example.com/bond}
+---
+apiVersion: sriovnetwork.k8snetworkplumbingwg.io/v1alpha1
+kind: SriovResourcePolicy
+metadata:
+  name: 00-auto-attach-bond
+  namespace: dra-driver-sriov
+spec:
+  configs:
+  - deviceAttributesSelector:
+      matchLabels: {auto-attach-poc: bond}
+    resourceFilters:
+    - vendors: ["8086"]
+      linkType: eth
+---
+apiVersion: k8s.cni.cncf.io/v1
+kind: NetworkAttachmentDefinition
+metadata:
+  name: bond-vf
+  namespace: dra-multus-bond
+  annotations:
+    k8s.v1.cni.cncf.io/resourceName: example.com/bond
+spec:
+  config: |-
+    {
+      "cniVersion": "1.0.0",
+      "name": "bond-vf",
+      "type": "sriov"
+    }
+---
+apiVersion: k8s.cni.cncf.io/v1
+kind: NetworkAttachmentDefinition
+metadata:
+  name: bonded
+  namespace: dra-multus-bond
+spec:
+  config: |-
+    {
+      "cniVersion": "1.0.0",
+      "type": "bond",
+      "name": "bonded",
+      "mode": "active-backup",
+      "failOverMac": 1,
+      "linksInContainer": true,
+      "miimon": "100",
+      "links": [{"name": "net1"}, {"name": "net2"}],
+      "ipam": {"type": "host-local", "subnet": "10.31.0.0/24"}
+    }
+---
+apiVersion: resource.k8s.io/v1
+kind: DeviceClass
+metadata:
+  name: auto-attach-bond
+spec:
+  selectors:
+  - cel:
+      expression: >-
+        device.driver == "sriovnetwork.k8snetworkplumbingwg.io" &&
+        has(device.attributes["k8s.cni.cncf.io"].resourceName) &&
+        device.attributes["k8s.cni.cncf.io"].resourceName == "example.com/bond"
+  config:
+  - opaque:
+      driver: sriovnetwork.k8snetworkplumbingwg.io
+      parameters:
+        apiVersion: sriovnetwork.k8snetworkplumbingwg.io/v1alpha1
+        kind: VfConfig
+        requireAutoAttach: true
+        netAttachDefNamespace: dra-multus-bond
+        netAttachDefName: bond-vf
+---
+apiVersion: resource.k8s.io/v1
+kind: ResourceClaimTemplate
+metadata:
+  name: bond-vfs
+  namespace: dra-multus-bond
+spec:
+  spec:
+    devices:
+      requests:
+      - name: primary
+        exactly:
+          deviceClassName: auto-attach-bond
+      - name: backup
+        exactly:
+          deviceClassName: auto-attach-bond
+      config:
+      - requests: [primary]
+        opaque:
+          driver: sriovnetwork.k8snetworkplumbingwg.io
+          parameters:
+            apiVersion: sriovnetwork.k8snetworkplumbingwg.io/v1alpha1
+            kind: VfConfig
+            ifName: net1
+      - requests: [backup]
+        opaque:
+          driver: sriovnetwork.k8snetworkplumbingwg.io
+          parameters:
+            apiVersion: sriovnetwork.k8snetworkplumbingwg.io/v1alpha1
+            kind: VfConfig
+            ifName: net2
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: bond-workload
+  namespace: dra-multus-bond
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: bond-workload
+  template:
+    metadata:
+      labels:
+        app: bond-workload
+      annotations:
+        k8s.v1.cni.cncf.io/networks: bonded@bond0
+    spec:
+      terminationGracePeriodSeconds: 2
+      containers:
+      - name: workload
+        image: quay.io/schseba/toolbox:latest
+        command: ["/bin/bash", "-c", "sleep infinity"]
+        securityContext:
+          runAsUser: 0
+          capabilities:
+            add: [NET_ADMIN, NET_RAW]
+        resources:
+          claims:
+          - name: devices
+      resourceClaims:
+      - name: devices
+        resourceClaimTemplateName: bond-vfs

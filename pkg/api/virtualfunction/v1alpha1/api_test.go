@@ -52,6 +52,9 @@ var _ = Describe("VfConfig", func() {
 
 	Describe("Validate", func() {
 		Context("Success Cases", func() {
+			It("accepts a DeviceClass requiring the VF network mapping", func() {
+				Expect((&VfConfig{RequireAutoAttach: true}).Validate()).To(Succeed())
+			})
 			It("should validate config with all required fields", func() {
 				config := &VfConfig{
 					Driver:           "vfio-pci",
@@ -350,7 +353,7 @@ var _ = Describe("VfConfig", func() {
 				Expect(base.Driver).To(Equal("netdevice"))
 			})
 
-			It("should not affect NetAttachDefNamespace field", func() {
+			It("should replace the NAD name and namespace together", func() {
 				base := &VfConfig{
 					Driver:                "vfio-pci",
 					NetAttachDefName:      "net1",
@@ -364,9 +367,10 @@ var _ = Describe("VfConfig", func() {
 
 				base.Override(other)
 
-				// NetAttachDefNamespace should remain unchanged
-				Expect(base.NetAttachDefNamespace).To(Equal("default"))
+				Expect(base.NetAttachDefNamespace).To(Equal("other-namespace"))
 				Expect(base.Driver).To(Equal("netdevice"))
+				base.Override(&VfConfig{NetAttachDefName: "pod-local"})
+				Expect(base.NetAttachDefNamespace).To(BeEmpty())
 			})
 		})
 	})

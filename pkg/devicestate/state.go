@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 
 	resourceapi "k8s.io/api/resource/v1"
 	k8stypes "k8s.io/apimachinery/pkg/types"
@@ -29,6 +31,7 @@ import (
 
 // Manager tracks discovered SR-IOV devices and manages claim prepare/unprepare lifecycle.
 type Manager struct {
+	inventoryMu            sync.RWMutex
 	k8sClient              flags.ClientSets
 	cdi                    *cdi.Handler
 	deviceInfoStore        DeviceInfoStore
@@ -40,6 +43,7 @@ type Manager struct {
 	// device key also indicates that the device is advertised (policy-matched).
 	policyAttrKeys    map[string]map[resourceapi.QualifiedName]bool
 	configurationMode string
+	multusAutoAttach  bool
 	iommuAvailable    bool
 }
 
@@ -76,6 +80,7 @@ func NewManager(config *drasriovtypes.Config, cdi *cdi.Handler, deviceInfoStore 
 		deviceInfoStore:        deviceInfoStore,
 		allocatable:            allocatable,
 		configurationMode:      configurationMode,
+		multusAutoAttach:       config.Flags.MultusAutoAttach,
 		iommuAvailable:         host.GetHelpers().IsIommufdAvailable(),
 	}
 
@@ -84,7 +89,9 @@ func NewManager(config *drasriovtypes.Config, cdi *cdi.Handler, deviceInfoStore 
 
 // GetAllocatableDevices returns the allocatable devices
 func (s *Manager) GetAllocatableDevices() drasriovtypes.AllocatableDevices {
-	return s.allocatable
+	s.inventoryMu.RLock()
+	defer s.inventoryMu.RUnlock()
+	return maps.Clone(s.allocatable)
 }
 
 // normalizeConfigurationMode validates the configured mode and applies defaulting.
@@ -103,6 +110,8 @@ func normalizeConfigurationMode(mode string) (string, error) {
 
 // GetAllocatableDeviceByName returns a discovered allocatable device and whether it exists.
 func (s *Manager) GetAllocatableDeviceByName(deviceName string) (resourceapi.Device, bool) {
+	s.inventoryMu.RLock()
+	defer s.inventoryMu.RUnlock()
 	device, exists := s.allocatable[deviceName]
 	return device, exists
 }
@@ -123,7 +132,7 @@ func (s *Manager) isMultusMode() bool {
 func (s *Manager) PrepareDevicesForClaim(ctx context.Context, ifNameIndex *int, claim *resourceapi.ResourceClaim) (drasriovtypes.PreparedDevices, error) {
 	logger := klog.FromContext(ctx).WithName("PrepareDevicesForClaim")
 
-	resultsConfig, err := getMapOfOpaqueDeviceConfigForDevice(configapi.Decoder, claim.Status.Allocation.Devices.Config)
+	resultsConfig, err := getMapOfOpaqueDeviceConfigForDevice(configapi.Decoder, claim.Status.Allocation.Devices.Config, s.multusAutoAttach, claim.Status.Allocation.Devices.Results)
 	if err != nil {
 		logger.Error(err, "failed to create map of opaque device config for device", "claim", *claim)
 		return nil, fmt.Errorf("error creating map of opaque device config for device: %v", err)
@@ -204,7 +213,7 @@ func (s *Manager) prepareDevices(ctx context.Context, ifNameIndex *int,
 func (s *Manager) applyConfigOnDevice(ctx context.Context, ifNameIndex *int, claim *resourceapi.ResourceClaim, config *configapi.VfConfig, result *resourceapi.DeviceRequestAllocationResult) (*drasriovtypes.PreparedDevice, error) {
 	logger := klog.FromContext(ctx).WithName("applyConfigOnDevice")
 	logger.V(3).Info("Applying config on device", "config", config, "result", result)
-	deviceInfo, exist := s.allocatable[result.Device]
+	deviceInfo, exist := s.GetAllocatableDeviceByName(result.Device)
 	if !exist {
 		return nil, fmt.Errorf("device %s not found in allocatable devices", result.Device)
 	}
@@ -221,7 +230,10 @@ func (s *Manager) applyConfigOnDevice(ctx context.Context, ifNameIndex *int, cla
 	}
 
 	var netAttachDefRawConfig string
-	var err error
+	network, err := s.resolveMultusNetwork(ctx, claim.Namespace, deviceInfo, config, multusResourceName, multusDeviceID)
+	if err != nil {
+		return nil, fmt.Errorf("resolve network for %s: %w", result.Device, err)
+	}
 	pciAddress := *deviceInfo.Attributes[consts.AttributePciAddress].StringValue
 	// if in standalone mode, we get the net attach def raw config and add the deviceID (PCI address) to it
 	if s.isStandaloneMode() {
@@ -379,6 +391,7 @@ func (s *Manager) applyConfigOnDevice(ctx context.Context, ifNameIndex *int, cla
 		IfName:             ifName,
 		PciAddress:         pciAddress,
 		MultusDeviceID:     multusDeviceID,
+		MultusNetwork:      network,
 		MultusResourceName: multusResourceName,
 		DeviceAttributes:   metadataAttributes,
 		PodUID:             string(claim.Status.ReservedFor[0].UID),
@@ -535,6 +548,8 @@ func (s *Manager) unprepareDevices(preparedDevices drasriovtypes.PreparedDevices
 
 // GetAdvertisedDevices returns only devices that are matched by a policy.
 func (s *Manager) GetAdvertisedDevices() drasriovtypes.AllocatableDevices {
+	s.inventoryMu.RLock()
+	defer s.inventoryMu.RUnlock()
 	result := make(drasriovtypes.AllocatableDevices, len(s.policyAttrKeys))
 	for name := range s.policyAttrKeys {
 		if device, exists := s.allocatable[name]; exists {
@@ -552,6 +567,7 @@ func (s *Manager) UpdatePolicyDevices(ctx context.Context, policyDevices map[str
 	logger := klog.FromContext(ctx).WithName("UpdatePolicyDevices")
 	logger.V(2).Info("Updating policy devices", "policyDeviceCount", len(policyDevices))
 
+	s.inventoryMu.Lock()
 	changesMade := false
 
 	// Clear policy attributes from devices no longer in the policy set
@@ -585,6 +601,8 @@ func (s *Manager) UpdatePolicyDevices(ctx context.Context, policyDevices map[str
 			continue
 		}
 
+		// Readers may be preparing a VF with the previous mapping.
+		device.Attributes = maps.Clone(device.Attributes)
 		if device.Attributes == nil {
 			device.Attributes = make(map[resourceapi.QualifiedName]resourceapi.DeviceAttribute)
 		}
@@ -624,14 +642,17 @@ func (s *Manager) UpdatePolicyDevices(ctx context.Context, policyDevices map[str
 		s.policyAttrKeys[deviceName] = newKeys
 	}
 
+	total, advertised := len(s.allocatable), len(s.policyAttrKeys)
+	callback := s.republishCallback
+	s.inventoryMu.Unlock()
 	if !changesMade {
 		logger.V(2).Info("No changes to policy devices")
 		return nil
 	}
 
-	logger.Info("Policy devices updated", "totalDevices", len(s.allocatable), "advertisedDevices", len(s.policyAttrKeys))
-	if s.republishCallback != nil {
-		if err := s.republishCallback(ctx); err != nil {
+	logger.Info("Policy devices updated", "totalDevices", total, "advertisedDevices", advertised)
+	if callback != nil {
+		if err := callback(ctx); err != nil {
 			logger.Error(err, "Failed to republish resources after policy update")
 			return fmt.Errorf("failed to republish resources: %w", err)
 		}
@@ -654,6 +675,7 @@ func (s *Manager) clearPolicyAttributes(deviceName string) bool {
 		return false
 	}
 
+	device.Attributes = maps.Clone(device.Attributes)
 	for key := range oldKeys {
 		delete(device.Attributes, key)
 	}
@@ -695,5 +717,7 @@ func buildMetadataAttributes(attrs map[resourceapi.QualifiedName]resourceapi.Dev
 
 // SetRepublishCallback sets the callback function to trigger resource republishing
 func (s *Manager) SetRepublishCallback(callback func(context.Context) error) {
+	s.inventoryMu.Lock()
+	defer s.inventoryMu.Unlock()
 	s.republishCallback = callback
 }
