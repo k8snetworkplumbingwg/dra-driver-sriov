@@ -3,6 +3,7 @@ package driver
 import (
 	"context"
 	"errors"
+	"strconv"
 	"sync/atomic"
 	"time"
 
@@ -13,6 +14,8 @@ import (
 	"github.com/jaypipes/pcidb"
 	"go.uber.org/mock/gomock"
 
+	nadv1 "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
+	corev1 "k8s.io/api/core/v1"
 	resourceapi "k8s.io/api/resource/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -21,11 +24,16 @@ import (
 	k8stypes "k8s.io/apimachinery/pkg/types"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
+	"k8s.io/dynamic-resource-allocation/kubeletplugin"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	crfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	configapi "github.com/k8snetworkplumbingwg/dra-driver-sriov/pkg/api/virtualfunction/v1alpha1"
 	"github.com/k8snetworkplumbingwg/dra-driver-sriov/pkg/cdi"
 	"github.com/k8snetworkplumbingwg/dra-driver-sriov/pkg/consts"
 	"github.com/k8snetworkplumbingwg/dra-driver-sriov/pkg/devicestate"
+	mockstate "github.com/k8snetworkplumbingwg/dra-driver-sriov/pkg/devicestate/mock"
+	"github.com/k8snetworkplumbingwg/dra-driver-sriov/pkg/flags"
 	"github.com/k8snetworkplumbingwg/dra-driver-sriov/pkg/host"
 	mock_host "github.com/k8snetworkplumbingwg/dra-driver-sriov/pkg/host/mock"
 	"github.com/k8snetworkplumbingwg/dra-driver-sriov/pkg/podmanager"
@@ -50,6 +58,7 @@ var _ = Describe("PrepareResourceClaims status write", func() {
 	var (
 		mockCtrl    *gomock.Controller
 		mockHost    *mock_host.MockInterface
+		info        *mockstate.MockDeviceInfoStore
 		origHelpers host.Interface
 		bindDelay   time.Duration
 		fake        *k8sfake.Clientset
@@ -128,20 +137,26 @@ var _ = Describe("PrepareResourceClaims status write", func() {
 			return "", nil
 		}).AnyTimes()
 
-		// MULTUS mode skips the NetworkAttachmentDefinition lookup, the only other API call.
+		scheme := runtime.NewScheme()
+		Expect(nadv1.AddToScheme(scheme)).To(Succeed())
+		nad := &nadv1.NetworkAttachmentDefinition{ObjectMeta: metav1.ObjectMeta{
+			Name: "rail", Namespace: "fabric", UID: "rail-uid", Annotations: map[string]string{consts.MultusResourceNameAnnotation: "example.com/rail"},
+		}}
 		cfg := &types.Config{Flags: &types.Flags{
-			ConfigurationMode:           string(consts.ConfigurationModeMultus),
+			ConfigurationMode: string(consts.ConfigurationModeMultus), MultusAutoAttach: true, NodeName: "node",
 			KubeletPluginsDirectoryPath: GinkgoT().TempDir(),
 			DefaultInterfacePrefix:      "net",
-		}}
+		}, K8sClient: flags.ClientSets{Client: crfake.NewClientBuilder().WithScheme(scheme).WithObjects(nad).Build()}}
 		cdiHandler, err := cdi.NewHandler(GinkgoT().TempDir())
 		Expect(err).NotTo(HaveOccurred())
-		manager, err := devicestate.NewManager(cfg, cdiHandler, nil)
+		info = mockstate.NewMockDeviceInfoStore(mockCtrl)
+		manager, err := devicestate.NewManager(cfg, cdiHandler, info)
 		Expect(err).NotTo(HaveOccurred())
 		pm, err := podmanager.NewPodManager(cfg)
 		Expect(err).NotTo(HaveOccurred())
 
-		fake = k8sfake.NewSimpleClientset(newClaim("claim-a", deviceNames[0]), newClaim("claim-b", deviceNames[1]))
+		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: "pod", UID: podUID}, Spec: corev1.PodSpec{NodeName: "node"}}
+		fake = k8sfake.NewSimpleClientset(pod, newClaim("claim-a", deviceNames[0]), newClaim("claim-b", deviceNames[1]))
 		d = &Driver{client: fake, deviceStateManager: manager, podManager: pm, cdi: cdiHandler, config: cfg}
 	})
 
@@ -150,6 +165,55 @@ var _ = Describe("PrepareResourceClaims status write", func() {
 		mockCtrl.Finish()
 	})
 
+	It("recovers the Pod selections from checkpoint and cleans device-info on unprepare", func(ctx SpecContext) {
+		const resource, network, fabric = "example.com/rail", "rail", "fabric"
+		attrs := map[resourceapi.QualifiedName]resourceapi.DeviceAttribute{
+			consts.AttributeMultusResourceName:    {StringValue: new(resource)},
+			consts.AttributeNetAttachDefName:      {StringValue: new(network)},
+			consts.AttributeNetAttachDefNamespace: {StringValue: new(fabric)},
+		}
+		Expect(d.deviceStateManager.UpdatePolicyDevices(ctx, map[string]map[resourceapi.QualifiedName]resourceapi.DeviceAttribute{
+			deviceNames[0]: attrs, deviceNames[1]: attrs,
+		})).To(Succeed())
+		for _, vf := range vfs {
+			mockHost.EXPECT().GetDriverByBusAndDevice(vf.PciAddress).Return("iavf", nil)
+			mockHost.EXPECT().IsDpdkDriver("iavf").Return(false)
+			mockHost.EXPECT().GetRDMADevicesForPCI(vf.PciAddress).Return(nil)
+			info.EXPECT().CleanDeviceInfoForDP(resource, vf.PciAddress).Times(2)
+			info.EXPECT().SaveDeviceInfoForDP(resource, vf.PciAddress, &nadv1.DeviceInfo{
+				Type: nadv1.DeviceInfoTypePCI, Version: nadv1.DeviceInfoVersion, Pci: &nadv1.PciDevice{PciAddress: vf.PciAddress},
+			})
+		}
+		selection := func() string {
+			pod, err := fake.CoreV1().Pods(namespace).Get(ctx, "pod", metav1.GetOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			return pod.Annotations[consts.MultusNetworksAnnotation]
+		}
+		claims := []*resourceapi.ResourceClaim{getClaim("claim-a"), getClaim("claim-b")}
+		for i, claim := range claims {
+			results, err := d.PrepareResourceClaims(ctx, []*resourceapi.ResourceClaim{claim})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(results[claim.UID].Err).NotTo(HaveOccurred())
+			Expect(selection()).To(ContainSubstring("net" + strconv.Itoa(i+1)))
+		}
+		before := selection()
+		pm, err := podmanager.NewPodManager(d.config)
+		Expect(err).NotTo(HaveOccurred())
+		d.podManager = pm
+		_, err = d.PrepareResourceClaims(ctx, claims)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(selection()).To(Equal(before))
+		for _, claim := range claims {
+			key := kubeletplugin.NamespacedObject{NamespacedName: client.ObjectKeyFromObject(claim), UID: claim.UID}
+			results, err := d.UnprepareResourceClaims(ctx, []kubeletplugin.NamespacedObject{key})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(results[claim.UID]).To(Succeed())
+		}
+		Expect(selection()).To(Equal(before))
+		var nad nadv1.NetworkAttachmentDefinition
+		Expect(d.config.K8sClient.Get(ctx, client.ObjectKey{Namespace: fabric, Name: network}, &nad)).To(Succeed())
+		Expect(string(nad.UID)).To(Equal("rail-uid"))
+	})
 	It("records the applied configuration on the claim", func() {
 		calls := statusUpdates(nil)
 

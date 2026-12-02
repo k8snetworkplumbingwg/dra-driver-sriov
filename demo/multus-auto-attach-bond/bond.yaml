@@ -4,13 +4,26 @@ metadata:
   name: dra-multus-bond
 ---
 apiVersion: sriovnetwork.k8snetworkplumbingwg.io/v1alpha1
+kind: DeviceAttributes
+metadata:
+  name: auto-attach-bond-attrs
+  namespace: dra-driver-sriov
+  labels:
+    auto-attach-poc: bond
+spec:
+  attributes:
+    k8s.cni.cncf.io/resourceName: {string: example.com/bond}
+---
+apiVersion: sriovnetwork.k8snetworkplumbingwg.io/v1alpha1
 kind: SriovResourcePolicy
 metadata:
   name: 00-auto-attach-bond
   namespace: dra-driver-sriov
 spec:
   configs:
-  - resourceFilters:
+  - deviceAttributesSelector:
+      matchLabels: {auto-attach-poc: bond}
+    resourceFilters:
     - vendors: ["8086"]
       linkType: eth
 ---
@@ -19,10 +32,13 @@ kind: NetworkAttachmentDefinition
 metadata:
   name: bond-vf
   namespace: dra-multus-bond
+  annotations:
+    k8s.v1.cni.cncf.io/resourceName: example.com/bond
 spec:
   config: |-
     {
       "cniVersion": "1.0.0",
+      "name": "bond-vf",
       "type": "sriov"
     }
 ---
@@ -52,13 +68,18 @@ metadata:
 spec:
   selectors:
   - cel:
-      expression: device.driver == "sriovnetwork.k8snetworkplumbingwg.io"
+      expression: >-
+        device.driver == "sriovnetwork.k8snetworkplumbingwg.io" &&
+        has(device.attributes["k8s.cni.cncf.io"].resourceName) &&
+        device.attributes["k8s.cni.cncf.io"].resourceName == "example.com/bond"
   config:
   - opaque:
       driver: sriovnetwork.k8snetworkplumbingwg.io
       parameters:
         apiVersion: sriovnetwork.k8snetworkplumbingwg.io/v1alpha1
         kind: VfConfig
+        requireAutoAttach: true
+        netAttachDefNamespace: dra-multus-bond
         netAttachDefName: bond-vf
 ---
 apiVersion: resource.k8s.io/v1

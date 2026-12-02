@@ -2,9 +2,12 @@ package devicestate
 
 import (
 	"fmt"
+	"slices"
 
 	resourceapi "k8s.io/api/resource/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/dynamic-resource-allocation/resourceclaim"
 	"k8s.io/klog/v2"
 
 	configapi "github.com/k8snetworkplumbingwg/dra-driver-sriov/pkg/api/virtualfunction/v1alpha1"
@@ -25,6 +28,7 @@ import (
 func getMapOfOpaqueDeviceConfigForDevice(
 	decoder runtime.Decoder,
 	possibleConfigs []resourceapi.DeviceAllocationConfiguration,
+	autoAttach bool, results []resourceapi.DeviceRequestAllocationResult,
 ) (map[string]*configapi.VfConfig, error) {
 	// Collect all configs in order of reverse precedence.
 	var classConfigs []resourceapi.DeviceAllocationConfiguration
@@ -70,12 +74,21 @@ func getMapOfOpaqueDeviceConfigForDevice(
 		if !ok {
 			return nil, fmt.Errorf("decoded config is not a VfConfig")
 		}
-		requests := config.Requests
-		if len(requests) == 0 {
-			// Empty Requests means the config applies to all requests in the claim.
-			requests = []string{""}
+		if config.Source == resourceapi.AllocationConfigSourceClaim && (vfConfig.RequireAutoAttach ||
+			(autoAttach && (vfConfig.NetAttachDefName != "" || vfConfig.NetAttachDefNamespace != ""))) {
+			return nil, fmt.Errorf("automatic network selection must come from a DeviceClass or device attributes")
 		}
-		for _, request := range requests {
+		requests := sets.New(config.Requests...)
+		if len(config.Requests) == 0 {
+			requests.Insert("")
+		}
+		// Apply wildcard and parent-request configurations before more specific overrides.
+		for _, result := range results {
+			if result.Driver == consts.DriverName && (len(config.Requests) == 0 || slices.Contains(config.Requests, resourceclaim.BaseRequestRef(result.Request))) {
+				requests.Insert(result.Request)
+			}
+		}
+		for request := range requests {
 			resultConfig, found := resultConfigs[request]
 			if !found {
 				resultConfig = configapi.DefaultVfConfig()

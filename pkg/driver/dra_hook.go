@@ -33,14 +33,30 @@ func (d *Driver) PrepareResourceClaims(ctx context.Context, claims []*resourceap
 
 	// we share this between all the claims so we can enumerate network interfaces
 	ifNameIndex := 0
+	var newClaims []*resourceapi.ResourceClaim
+	autoAttach := d.config != nil && d.config.Flags.MultusAutoAttach
 	// let's prepare the claims
 	for _, claim := range claims {
 		logger.V(1).Info("Preparing claim", "claim", claim.UID)
 		logger.V(3).Info("Claim", "claim", claim)
+		alreadyPrepared := false
+		if len(claim.Status.ReservedFor) == 1 {
+			_, alreadyPrepared = d.podManager.Get(claim.Status.ReservedFor[0].UID, claim.UID)
+		}
 		result[claim.UID] = d.prepareResourceClaim(ctx, &statusBudget, &ifNameIndex, claim)
 		logger.V(1).Info("Prepared claim", "claim", claim.UID, "result", result[claim.UID])
 		if result[claim.UID].Err != nil {
 			logger.Error(result[claim.UID].Err, "failed to prepare resource claim", "claim", claim)
+		} else if !alreadyPrepared {
+			newClaims = append(newClaims, claim)
+		}
+	}
+
+	if autoAttach {
+		for _, claim := range claims {
+			if r := result[claim.UID]; r.Err != nil {
+				return result, r.Err
+			}
 		}
 	}
 
@@ -67,7 +83,7 @@ func (d *Driver) PrepareResourceClaims(ctx context.Context, claims []*resourceap
 		if !exist {
 			baseErr := fmt.Errorf("device not found for device name %s", preparedDevice.Device.DeviceName)
 			logger.Error(baseErr, "Error preparing devices for claim")
-			if cleanupErr := d.rollbackPreparedClaims(ctx, claims); cleanupErr != nil {
+			if cleanupErr := d.rollbackPreparedClaims(ctx, newClaims); cleanupErr != nil {
 				return result, errors.Join(baseErr, fmt.Errorf("cleanup failed after prepare error: %w", cleanupErr))
 			}
 			return result, baseErr
@@ -79,12 +95,18 @@ func (d *Driver) PrepareResourceClaims(ctx context.Context, claims []*resourceap
 	if err != nil {
 		logger.Error(err, "Error creating global spec file for pod", "pod", podUID)
 		baseErr := fmt.Errorf("error creating global spec file for pod: %w", err)
-		if cleanupErr := d.rollbackPreparedClaims(ctx, claims); cleanupErr != nil {
+		if cleanupErr := d.rollbackPreparedClaims(ctx, newClaims); cleanupErr != nil {
 			return result, errors.Join(baseErr, fmt.Errorf("cleanup failed after global spec error: %w", cleanupErr))
 		}
 		return result, baseErr
 	}
 
+	// Patch as the last fallible operation. A failed CDI prepare leaves the Pod untouched.
+	if autoAttach {
+		if err := d.ensureMultusAttachments(ctx, claims[0].Namespace, claims[0].Status.ReservedFor[0], preparedDevices); err != nil {
+			return result, err
+		}
+	}
 	logger.V(3).Info("Prepared claims", "result", result)
 	return result, nil
 }
@@ -96,17 +118,13 @@ func (d *Driver) rollbackPreparedClaims(ctx context.Context, claims []*resourcea
 		if claim == nil {
 			continue
 		}
-		var consumer *resourceapi.ResourceClaimConsumerReference
-		if refs := claim.Status.ReservedFor; len(refs) == 1 && refs[0].Resource == consts.PodResource && refs[0].APIGroup == "" {
-			consumer = &refs[0]
-		}
 		if err := d.unprepareResourceClaim(ctx, kubeletplugin.NamespacedObject{
 			NamespacedName: k8stypes.NamespacedName{
 				Name:      claim.Name,
 				Namespace: claim.Namespace,
 			},
 			UID: claim.UID,
-		}, consumer); err != nil {
+		}); err != nil {
 			errs = append(errs, fmt.Errorf("failed to rollback claim %s: %w", claim.UID, err))
 		}
 	}
@@ -133,30 +151,21 @@ func (d *Driver) prepareResourceClaim(ctx context.Context, statusBudget *time.Du
 		}
 	}
 
-	consumer := claim.Status.ReservedFor[0]
-	multusAutoAttach := false
-	if d.config != nil {
-		multusAutoAttach = d.config.Flags.MultusAutoAttach
-	}
-	if multusAutoAttach && (consumer.Resource != consts.PodResource || consumer.APIGroup != "") {
-		return kubeletplugin.PrepareResult{Err: fmt.Errorf("claim %s/%s requires a Pod consumer", claim.Namespace, claim.Name)}
-	}
-
 	if claim.Status.Allocation == nil {
 		logger.Error(fmt.Errorf("claim not yet allocated"), "Prepare failed", "claim", claim.UID)
 		return kubeletplugin.PrepareResult{Err: fmt.Errorf("claim not yet allocated")}
 	}
 
+	// get the pod UID
+	consumer := claim.Status.ReservedFor[0]
+	if d.config != nil && d.config.Flags.MultusAutoAttach && (consumer.Resource != consts.PodResource || consumer.APIGroup != "") {
+		return kubeletplugin.PrepareResult{Err: fmt.Errorf("claim %s/%s requires a Pod consumer", claim.Namespace, claim.Name)}
+	}
 	podUID := consumer.UID
 
 	// check if the pod claim is already prepared and return the prepared devices
 	preparedDevices, isAlreadyPrepared := d.podManager.Get(podUID, claim.UID)
 	if isAlreadyPrepared {
-		if multusAutoAttach {
-			if err := d.ensureMultusAttachments(ctx, claim, consumer, preparedDevices); err != nil {
-				return kubeletplugin.PrepareResult{Err: err}
-			}
-		}
 		var prepared []kubeletplugin.Device
 		for _, preparedDevice := range preparedDevices {
 			prepared = append(prepared, preparedDevice.ToKubeletPluginDevice(nil))
@@ -224,11 +233,6 @@ func (d *Driver) prepareResourceClaim(ctx context.Context, statusBudget *time.Du
 		logger.V(2).Info("Updated claim status", "claim", claim.UID, "deviceCount", len(deviceStatuses))
 	}
 
-	if multusAutoAttach {
-		if err := d.ensureMultusAttachments(ctx, claim, consumer, preparedDevices); err != nil {
-			return kubeletplugin.PrepareResult{Err: err}
-		}
-	}
 	logger.V(3).Info("Returning prepared devices for claim", "claim", claim.UID, "prepared", prepared)
 	return kubeletplugin.PrepareResult{Devices: prepared}
 }
@@ -240,14 +244,14 @@ func (d *Driver) UnprepareResourceClaims(ctx context.Context, claims []kubeletpl
 	result := make(map[k8stypes.UID]error)
 
 	for _, claim := range claims {
-		result[claim.UID] = d.unprepareResourceClaim(ctx, claim, nil)
+		result[claim.UID] = d.unprepareResourceClaim(ctx, claim)
 	}
 
 	logger.V(3).Info("Unprepared claims", "result", result)
 	return result, nil
 }
 
-func (d *Driver) unprepareResourceClaim(ctx context.Context, claim kubeletplugin.NamespacedObject, rollbackConsumer *resourceapi.ResourceClaimConsumerReference) error {
+func (d *Driver) unprepareResourceClaim(ctx context.Context, claim kubeletplugin.NamespacedObject) error {
 	logger := klog.FromContext(ctx).WithName("unprepareResourceClaim")
 	logger.V(1).Info("Unpreparing resource claim", "claim", claim.UID)
 	logger.V(3).Info("claim", "claim", claim)
@@ -257,25 +261,8 @@ func (d *Driver) unprepareResourceClaim(ctx context.Context, claim kubeletplugin
 		return nil
 	}
 
-	multusAutoAttach := false
-	if d.config != nil {
-		multusAutoAttach = d.config.Flags.MultusAutoAttach
-	}
-
-	if multusAutoAttach && rollbackConsumer != nil {
-		if err := d.deleteMultusAttachments(ctx, claim.Namespace, claim.UID, rollbackConsumer); err != nil {
-			return err
-		}
-	}
-
 	if err := d.deviceStateManager.Unprepare(string(claim.UID), preparedDevices); err != nil {
 		return fmt.Errorf("error unpreparing devices for claim %v: %w", claim.UID, err)
-	}
-
-	if multusAutoAttach && rollbackConsumer == nil {
-		if err := d.deleteMultusAttachments(ctx, claim.Namespace, claim.UID, nil); err != nil {
-			return err
-		}
 	}
 
 	// delete the claim from the pod manager

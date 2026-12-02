@@ -122,7 +122,7 @@ func newApp() *cli.App {
 		},
 		&cli.BoolFlag{
 			Name:        "multus-auto-attach",
-			Usage:       "Create device-bound NADs and Pod network selections in MULTUS mode",
+			Usage:       "Select existing resource-annotated NADs for allocated VFs in MULTUS mode",
 			Destination: &flagsOptions.MultusAutoAttach,
 			EnvVars:     []string{"MULTUS_AUTO_ATTACH"},
 		},

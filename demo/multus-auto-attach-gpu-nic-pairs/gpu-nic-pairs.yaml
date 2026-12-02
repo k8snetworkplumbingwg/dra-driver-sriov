@@ -14,6 +14,8 @@ spec:
   attributes:
     sriovnetwork.k8snetworkplumbingwg.io/netAttachDefName:
       string: rail-a
+    sriovnetwork.k8snetworkplumbingwg.io/netAttachDefNamespace: {string: dra-multus-gpu-nic-pairs}
+    k8s.cni.cncf.io/resourceName: {string: example.com/rail-a}
 ---
 apiVersion: sriovnetwork.k8snetworkplumbingwg.io/v1alpha1
 kind: DeviceAttributes
@@ -26,6 +28,8 @@ spec:
   attributes:
     sriovnetwork.k8snetworkplumbingwg.io/netAttachDefName:
       string: rail-b
+    sriovnetwork.k8snetworkplumbingwg.io/netAttachDefNamespace: {string: dra-multus-gpu-nic-pairs}
+    k8s.cni.cncf.io/resourceName: {string: example.com/rail-b}
 ---
 apiVersion: sriovnetwork.k8snetworkplumbingwg.io/v1alpha1
 kind: SriovResourcePolicy
@@ -52,6 +56,8 @@ kind: NetworkAttachmentDefinition
 metadata:
   name: rail-a
   namespace: dra-multus-gpu-nic-pairs
+  annotations:
+    k8s.v1.cni.cncf.io/resourceName: example.com/rail-a
 spec:
   config: |-
     {
@@ -66,6 +72,8 @@ kind: NetworkAttachmentDefinition
 metadata:
   name: rail-b
   namespace: dra-multus-gpu-nic-pairs
+  annotations:
+    k8s.v1.cni.cncf.io/resourceName: example.com/rail-b
 spec:
   config: |-
     {
@@ -80,6 +88,13 @@ kind: DeviceClass
 metadata:
   name: auto-attach-pcie
 spec:
+  config:
+  - opaque:
+      driver: sriovnetwork.k8snetworkplumbingwg.io
+      parameters:
+        apiVersion: sriovnetwork.k8snetworkplumbingwg.io/v1alpha1
+        kind: VfConfig
+        requireAutoAttach: true
   selectors:
   - cel:
       expression: >-
@@ -123,6 +138,8 @@ spec:
         matchAttribute: resource.kubernetes.io/pcieRoot
       - requests: [gpu-0, gpu-1]
         distinctAttribute: resource.kubernetes.io/pcieRoot
+      - requests: [nic-0, nic-1]
+        distinctAttribute: k8s.cni.cncf.io/resourceName
 ---
 apiVersion: apps/v1
 kind: Deployment

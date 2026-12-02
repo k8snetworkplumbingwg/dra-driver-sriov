@@ -72,9 +72,9 @@ var _ = Describe("Multus automatic attachment", Label(framework.LabelMultus), Se
 					Expect(pci).NotTo(BeNil())
 					source := "single-network"
 					if count == 2 {
-						template := device.Attributes[consts.AttributeNetAttachDefName].StringValue
-						Expect(template).NotTo(BeNil())
-						source = *template
+						mapped := device.Attributes[consts.AttributeNetAttachDefName].StringValue
+						Expect(mapped).NotTo(BeNil())
+						source = *mapped
 					}
 					expected[*pci] = source
 				}
@@ -91,34 +91,26 @@ var _ = Describe("Multus automatic attachment", Label(framework.LabelMultus), Se
 			Expect(selections).To(HaveLen(count))
 			var status []nadv1.NetworkStatus
 			Expect(json.Unmarshal([]byte(pod.Annotations["k8s.v1.cni.cncf.io/network-status"]), &status)).To(Succeed())
-			nads := multusNADs(namespace)
+			networkNamespace := namespace
+			if count == 1 {
+				networkNamespace = "dra-multus-fabric"
+				local, err := multusNADs(namespace).List(ctx, metav1.ListOptions{})
+				Expect(err).NotTo(HaveOccurred())
+				Expect(local.Items).To(BeEmpty())
+			}
+			nads := multusNADs(networkNamespace)
 
 			rails := []string{}
 			for _, selection := range selections {
-				shadow, err := nads.Get(ctx, selection.Name, metav1.GetOptions{})
+				Expect(selection.Namespace).To(Equal(networkNamespace))
+				nad, err := nads.Get(ctx, selection.Name, metav1.GetOptions{})
 				Expect(err).NotTo(HaveOccurred())
-				Expect(shadow.GetAnnotations()).NotTo(HaveKey(consts.MultusResourceNameAnnotation))
-				Expect(shadow.GetOwnerReferences()).To(ContainElement(HaveField("UID", pod.UID)))
-				config := nadConfig(shadow)
-				pci, ok := config["deviceID"].(string)
-				Expect(ok).To(BeTrue())
-				Expect(expected).To(HaveKey(pci))
-				source, err := nads.Get(ctx, expected[pci], metav1.GetOptions{})
-				Expect(err).NotTo(HaveOccurred())
-				sourceConfig := nadConfig(source)
-				Expect(sourceConfig).NotTo(HaveKey("deviceID"))
-				Expect(source.GetAnnotations()).NotTo(HaveKey(consts.MultusResourceNameAnnotation))
-				if _, ok := sourceConfig["name"]; !ok {
-					sourceConfig["name"] = source.GetName()
-				}
-				Expect(config["name"]).To(Equal(sourceConfig["name"]))
-				Expect(config["ipam"]).To(Equal(sourceConfig["ipam"]))
+				Expect(nad.GetAnnotations()[consts.MultusResourceNameAnnotation]).NotTo(BeEmpty())
+				config := nadConfig(nad)
 				rails = append(rails, config["name"].(string))
-				delete(expected, pci)
-
 				var attachment nadv1.NetworkStatus
 				for _, entry := range status {
-					if entry.Name == namespace+"/"+selection.Name {
+					if entry.Name == networkNamespace+"/"+selection.Name && (selection.InterfaceRequest == "" || entry.Interface == selection.InterfaceRequest) {
 						attachment = entry
 						break
 					}
@@ -126,8 +118,12 @@ var _ = Describe("Multus automatic attachment", Label(framework.LabelMultus), Se
 				Expect(attachment.Interface).NotTo(BeEmpty())
 				path, err := clients.ExecInPod(ctx, namespace, podName, "workload", "readlink", "-f", "/sys/class/net/"+attachment.Interface+"/device")
 				Expect(err).NotTo(HaveOccurred())
-				Expect(filepath.Base(strings.TrimSpace(path))).To(Equal(pci))
-
+				pci := filepath.Base(strings.TrimSpace(path))
+				Expect(expected).To(HaveKeyWithValue(pci, selection.Name))
+				Expect(attachment.DeviceInfo).NotTo(BeNil())
+				Expect(attachment.DeviceInfo.Pci).NotTo(BeNil())
+				Expect(attachment.DeviceInfo.Pci.PciAddress).To(Equal(pci))
+				delete(expected, pci)
 				var addresses []struct {
 					AddrInfo []struct {
 						Local string `json:"local"`
@@ -176,6 +172,8 @@ var _ = Describe("Multus automatic attachment", Label(framework.LabelMultus), Se
 			Expect(err).NotTo(HaveOccurred())
 			Expect(selections).To(HaveLen(3))
 			Expect([]string{selections[0].InterfaceRequest, selections[1].InterfaceRequest}).To(ConsistOf("net1", "net2"))
+			Expect(selections[0].Name).To(Equal("bond-vf"))
+			Expect(selections[1].Name).To(Equal("bond-vf"))
 			Expect(selections[2].Name).To(Equal("bonded"))
 			Expect(selections[2].InterfaceRequest).To(Equal("bond0"))
 			members, err := clients.ExecInPod(ctx, namespace, pod.Name, "workload", "cat", "/sys/class/net/bond0/bonding/slaves")
@@ -198,19 +196,83 @@ var _ = Describe("Multus automatic attachment", Label(framework.LabelMultus), Se
 		clients.ExpectPodLinkInterfacesExact(ctx, namespace, pod.Name, "ctr0", "lo", "eth0", "net1")
 	})
 
-	It("rejects an automatic attachment template with a resourceName annotation", func() {
+	It("allocates and releases a rail address with Whereabouts and source-based routing", func() {
+		const namespace, fabric = "dra-multus-poc", "dra-multus-fabric"
+		pools := clients.Dynamic.Resource(schema.GroupVersionResource{Group: "whereabouts.cni.cncf.io", Version: "v1alpha1", Resource: "ippools"})
+		_, err := pools.List(ctx, metav1.ListOptions{Limit: 1})
+		if apierrors.IsNotFound(err) {
+			Skip("Whereabouts with Kubernetes IPPool storage is required")
+		}
+		Expect(err).NotTo(HaveOccurred())
+		applyMultusFixture("multus-auto-attach", "single-vf.yaml", namespace, func(data string) string {
+			const original = `"type": "sriov",
+      "ipam": {"type": "host-local", "subnet": "10.30.0.0/24"}`
+			const chain = `"plugins": [
+        {"type": "sriov", "ipam": {"type": "whereabouts", "range": "10.30.0.0/24"}},
+        {"type": "sbr"}
+      ]`
+			Expect(data).To(ContainSubstring(original))
+			return strings.Replace(data, original, chain, 1)
+		})
+		clients.WaitForDeploymentReady(ctx, namespace, "workload1")
+		names, err := clients.PodNamesForDeployment(ctx, namespace, "workload1")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(names).To(HaveLen(1))
+		pod := clients.WaitForPodReady(ctx, namespace, names[0])
+		var status []nadv1.NetworkStatus
+		Expect(json.Unmarshal([]byte(pod.Annotations[nadv1.NetworkStatusAnnot]), &status)).To(Succeed())
+		var ip string
+		for _, attachment := range status {
+			if attachment.Name == fabric+"/single-network" {
+				Expect(attachment.IPs).To(HaveLen(1))
+				ip = attachment.IPs[0]
+			}
+		}
+		address, err := netip.ParseAddr(ip)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(netip.MustParsePrefix("10.30.0.0/24").Contains(address)).To(BeTrue())
+		rules, err := clients.ExecInPod(ctx, namespace, pod.Name, "workload", "ip", "-4", "rule", "show", "from", ip+"/32")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(rules).To(ContainSubstring("from " + ip + " lookup "))
+		hasLease := func(g Gomega) bool {
+			list, err := pools.List(ctx, metav1.ListOptions{})
+			g.Expect(err).NotTo(HaveOccurred())
+			for _, pool := range list.Items {
+				cidr, _, err := unstructured.NestedString(pool.Object, "spec", "range")
+				g.Expect(err).NotTo(HaveOccurred())
+				if cidr != "10.30.0.0/24" {
+					continue
+				}
+				leases, _, err := unstructured.NestedMap(pool.Object, "spec", "allocations")
+				g.Expect(err).NotTo(HaveOccurred())
+				for _, lease := range leases {
+					if lease.(map[string]any)["podref"] == namespace+"/"+pod.Name {
+						return true
+					}
+				}
+			}
+			return false
+		}
+		Eventually(hasLease, framework.DefaultTimeout, time.Second).Should(BeTrue())
+		Expect(clients.Clientset.AppsV1().Deployments(namespace).Delete(ctx, "workload1", metav1.DeleteOptions{})).To(Succeed())
+		Eventually(hasLease, framework.DefaultTimeout, time.Second).Should(BeFalse())
+		_, err = multusNADs(fabric).Get(ctx, "single-network", metav1.GetOptions{})
+		Expect(err).NotTo(HaveOccurred())
+	})
+
+	It("rejects a NAD that advertises a different resource", func() {
 		const namespace = "dra-multus-poc"
 		const key = consts.MultusResourceNameAnnotation
 		applyMultusFixture("multus-auto-attach", "single-vf.yaml", namespace, func(data string) string {
-			return strings.Replace(data, "  name: single-network\n", "  name: single-network\n  annotations:\n    "+key+": sriov-vf\n", 1)
+			return strings.Replace(data, key+": example.com/single", key+": example.com/other", 1)
 		})
 
 		Eventually(func(g Gomega) {
 			events, err := clients.Clientset.CoreV1().Events(namespace).List(ctx, metav1.ListOptions{})
 			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(events.Items).To(ContainElement(HaveField("Message", ContainSubstring(key+" annotation is present"))))
+			g.Expect(events.Items).To(ContainElement(HaveField("Message", ContainSubstring(key+"=example.com/single"))))
 		}, framework.DefaultTimeout, time.Second).Should(Succeed())
-		nads, err := multusNADs(namespace).List(ctx, metav1.ListOptions{})
+		nads, err := multusNADs("dra-multus-fabric").List(ctx, metav1.ListOptions{})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(nads.Items).To(HaveLen(1))
 		Expect(nads.Items[0].GetName()).To(Equal("single-network"))
@@ -245,6 +307,9 @@ func applyMultusFixture(demo, fixture, namespace string, edit func(string) strin
 		}
 		if len(applied) > 0 {
 			clients.WaitForNamespaceGone(ctx, namespace)
+			if demo == "multus-auto-attach" {
+				clients.WaitForNamespaceGone(ctx, "dra-multus-fabric")
+			}
 		}
 	})
 	Expect(err).NotTo(HaveOccurred())

@@ -46,6 +46,8 @@ type VfConfig struct {
 	IfName                string `json:"ifName,omitempty"`
 	NetAttachDefName      string `json:"netAttachDefName,omitempty"`
 	NetAttachDefNamespace string `json:"netAttachDefNamespace,omitempty"`
+	// RequireAutoAttach makes a DeviceClass require a usable Multus network for each allocated VF.
+	RequireAutoAttach bool `json:"requireAutoAttach,omitempty"`
 }
 
 // DefaultGpuConfig provides the default GPU configuration.
@@ -63,6 +65,7 @@ func DefaultVfConfig() *VfConfig {
 
 // Override overrides a VfConfig config with another VfConfig config.
 func (c *VfConfig) Override(other *VfConfig) {
+	c.RequireAutoAttach = c.RequireAutoAttach || other.RequireAutoAttach
 	if other.Driver != "" {
 		c.Driver = other.Driver
 	}

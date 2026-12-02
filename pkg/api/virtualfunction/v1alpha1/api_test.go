@@ -52,6 +52,9 @@ var _ = Describe("VfConfig", func() {
 
 	Describe("Validate", func() {
 		Context("Success Cases", func() {
+			It("accepts a DeviceClass requiring the VF network mapping", func() {
+				Expect((&VfConfig{RequireAutoAttach: true}).Validate()).To(Succeed())
+			})
 			It("should validate config with all required fields", func() {
 				config := &VfConfig{
 					Driver:           "vfio-pci",

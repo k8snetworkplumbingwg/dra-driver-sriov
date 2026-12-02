@@ -3,6 +3,22 @@ kind: Namespace
 metadata:
   name: dra-multus-poc
 ---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: dra-multus-fabric
+---
+apiVersion: sriovnetwork.k8snetworkplumbingwg.io/v1alpha1
+kind: DeviceAttributes
+metadata:
+  name: auto-attach-single-attrs
+  namespace: dra-driver-sriov
+  labels:
+    auto-attach-poc: single
+spec:
+  attributes:
+    k8s.cni.cncf.io/resourceName: {string: example.com/single}
+---
 apiVersion: sriovnetwork.k8snetworkplumbingwg.io/v1alpha1
 kind: SriovResourcePolicy
 metadata:
@@ -10,7 +26,9 @@ metadata:
   namespace: dra-driver-sriov
 spec:
   configs:
-  - resourceFilters:
+  - deviceAttributesSelector:
+      matchLabels: {auto-attach-poc: single}
+    resourceFilters:
     - vendors: ["8086"]
       linkType: eth
 ---
@@ -18,11 +36,14 @@ apiVersion: k8s.cni.cncf.io/v1
 kind: NetworkAttachmentDefinition
 metadata:
   name: single-network
-  namespace: dra-multus-poc
+  namespace: dra-multus-fabric
+  annotations:
+    k8s.v1.cni.cncf.io/resourceName: example.com/single
 spec:
   config: |-
     {
       "cniVersion": "1.0.0",
+      "name": "single-network",
       "type": "sriov",
       "ipam": {"type": "host-local", "subnet": "10.30.0.0/24"}
     }
@@ -34,13 +55,18 @@ metadata:
 spec:
   selectors:
   - cel:
-      expression: device.driver == "sriovnetwork.k8snetworkplumbingwg.io"
+      expression: >-
+        device.driver == "sriovnetwork.k8snetworkplumbingwg.io" &&
+        has(device.attributes["k8s.cni.cncf.io"].resourceName) &&
+        device.attributes["k8s.cni.cncf.io"].resourceName == "example.com/single"
   config:
   - opaque:
       driver: sriovnetwork.k8snetworkplumbingwg.io
       parameters:
         apiVersion: sriovnetwork.k8snetworkplumbingwg.io/v1alpha1
         kind: VfConfig
+        requireAutoAttach: true
+        netAttachDefNamespace: dra-multus-fabric
         netAttachDefName: single-network
 ---
 apiVersion: resource.k8s.io/v1

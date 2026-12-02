@@ -67,6 +67,13 @@ type OpaqueDeviceConfig struct {
 	Config   runtime.Object
 }
 
+// MultusNetwork pins the administrator-selected NAD across kubelet prepare retries.
+type MultusNetwork struct {
+	Name      string
+	Namespace string
+	UID       k8stypes.UID
+}
+
 type PreparedDevice struct {
 	Device              drapbv1.Device
 	ClaimNamespacedName kubeletplugin.NamespacedObject
@@ -84,7 +91,8 @@ type PreparedDevice struct {
 	NetAttachDefConfig string
 	OriginalDriver     string // Store original driver for restoration during unprepare
 	// ShareID is nil for an unshared device; omitempty keeps old checkpoints verifiable.
-	ShareID *string `json:",omitempty"`
+	ShareID       *string        `json:",omitempty"`
+	MultusNetwork *MultusNetwork `json:",omitempty"`
 }
 
 // AllocatedDeviceStatus returns the device's entry for ResourceClaim.status.devices.

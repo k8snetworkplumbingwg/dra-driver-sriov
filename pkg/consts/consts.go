@@ -30,10 +30,7 @@ const (
 	DriverPluginCheckpointFile = "checkpoint.json"
 	MultusAttributePrefix      = "k8s.cni.cncf.io"
 
-	// Pod API identifiers
-	PodAPIVersion = "v1"
-	PodKind       = "Pod"
-	PodResource   = "pods"
+	PodResource = "pods"
 
 	AttributePciAddress         = DriverName + "/pciAddress"
 	AttributePFName             = DriverName + "/PFName"
@@ -76,18 +73,10 @@ const (
 	SysClassInfiniband = "/sys/class/infiniband"
 )
 
-// Multus attachment metadata. Pod annotations select the networks to attach.
-// A selected NAD's resourceName can match the resourceName attribute of a DRA
-// device in MULTUS mode. The NAD name and namespace attributes point to a
-// template for automatic attachment. The driver uses the claim UID, Pod UID,
-// and device name labels to find generated NADs on retry, and the claim UID
-// to clean them up.
+// Multus annotations and administrator-published network references.
 const (
 	MultusResourceNameAnnotation   = "k8s.v1.cni.cncf.io/resourceName"
 	MultusNetworksAnnotation       = "k8s.v1.cni.cncf.io/networks"
-	MultusAttachmentClaimLabel     = DriverName + "/attachment-claim"
-	MultusAttachmentPodLabel       = DriverName + "/attachment-pod"
-	MultusAttachmentDeviceLabel    = DriverName + "/attachment-device"
 	AttributeNetAttachDefName      = DriverName + "/netAttachDefName"
 	AttributeNetAttachDefNamespace = DriverName + "/netAttachDefNamespace"
 )

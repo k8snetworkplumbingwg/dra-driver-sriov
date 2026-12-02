@@ -22,7 +22,8 @@ Go + Ginkgo suite that validates DRA SR-IOV advertising and applies YAML under
    `make deploy-virtual-k8s-cluster`).
 2. `KUBECONFIG` pointing at that cluster (virtual deploy defaults to
    `~/.kcli/clusters/dra/auth/kubeconfig`).
-3. The bond cases require [Bond CNI](../../demo/multus-auto-attach-bond/README.md).
+3. The optional dynamic rail IPAM case requires Whereabouts with Kubernetes IPPool storage and the SBR CNI binary on worker nodes. With Multus namespace isolation enabled, include `dra-multus-fabric` in the permitted shared namespaces.
+4. The bond cases require [Bond CNI](../../demo/multus-auto-attach-bond/README.md).
 
 ## Run
 
