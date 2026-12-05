@@ -1,4 +1,4 @@
-package podmanager_test
+package preparedstate
 
 import (
 	"testing"
@@ -7,7 +7,7 @@ import (
 	. "github.com/onsi/gomega"
 )
 
-func TestPodManager(t *testing.T) {
+func TestPreparedState(t *testing.T) {
 	RegisterFailHandler(Fail)
-	RunSpecs(t, "PodManager Suite")
+	RunSpecs(t, "PreparedState Suite")
 }

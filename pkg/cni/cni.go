@@ -27,6 +27,7 @@ import (
 
 	"github.com/containerd/nri/pkg/api"
 	"github.com/containernetworking/cni/libcni"
+	cnitypes "github.com/containernetworking/cni/pkg/types"
 	cni100 "github.com/containernetworking/cni/pkg/types/100"
 	netattdefclientutils "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/utils"
 	resourcev1 "k8s.io/api/resource/v1"
@@ -60,45 +61,53 @@ func New(
 	return rntm
 }
 
-// AttachNetworks attaches network interfaces to a pod based on the provided ResourceClaim.
-// It processes the ResourceClaim's device allocation status, extracts CNI configuration for each device,
-// and invokes the CNI ADD operation for each relevant device. The results of the CNI operations are used
-// to update the ResourceClaim's status with allocated device information.
-// If a request fails, an error is returned together with the previous successful device status up to date.
-// If the status of a device is already set, CNI ADD will be skipped and the existing status will be preserved.
-func (rntm *Runtime) AttachNetwork(ctx context.Context, pod *api.PodSandbox, podNetworkNamespace string, deviceConfig *types.PreparedDevice) (*resourcev1.NetworkDeviceData, map[string]interface{}, error) {
+func podArgs(pod *api.PodSandbox) [][2]string {
+	return [][2]string{
+		{"IgnoreUnknown", "true"},
+		{"K8S_POD_NAMESPACE", pod.Namespace},
+		{"K8S_POD_NAME", pod.Name},
+		{"K8S_POD_INFRA_CONTAINER_ID", pod.Id},
+		{"K8S_POD_UID", pod.Uid},
+	}
+}
+
+// networkInputs builds the plugin configuration and runtime arguments for one
+// VF. ADD and DEL use the same sandbox identity, interface name and pod arguments.
+func (rntm *Runtime) networkInputs(pod *api.PodSandbox, podNetworkNamespace string, deviceConfig *types.PreparedDevice) (*libcni.PluginConfig, *libcni.RuntimeConf, error) {
 	rt := &libcni.RuntimeConf{
 		ContainerID: pod.Id,
 		NetNS:       podNetworkNamespace,
 		IfName:      deviceConfig.IfName,
-		Args: [][2]string{
-			{"IgnoreUnknown", "true"},
-			{"K8S_POD_NAMESPACE", pod.Namespace},
-			{"K8S_POD_NAME", pod.Name},
-			{"K8S_POD_INFRA_CONTAINER_ID", pod.Id},
-			{"K8S_POD_UID", pod.Uid},
-		},
+		Args:        podArgs(pod),
 	}
 	rawNetConf, err := netattdefclientutils.GetCNIConfigFromSpec(deviceConfig.NetAttachDefConfig, rntm.DriverName)
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to GetCNIConfigFromSpec: %v", err)
+		return nil, nil, fmt.Errorf("failed to GetCNIConfigFromSpec: %w", err)
 	}
 
 	pluginConf, err := libcni.NetworkPluginConfFromBytes(rawNetConf)
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to NetworkPluginConfFromBytes: %v", err)
+		return nil, nil, fmt.Errorf("failed to NetworkPluginConfFromBytes: %w", err)
 	}
-	klog.FromContext(ctx).V(3).Info("Runtime.AttachNetwork", "deviceConfig", deviceConfig)
+	return pluginConf, rt, nil
+}
 
+// addNetwork executes the prepared request and converts the plugin result for claim status.
+func (rntm *Runtime) addNetwork(ctx context.Context, pluginConf *libcni.PluginConfig, rt *libcni.RuntimeConf) (*resourcev1.NetworkDeviceData, map[string]any, error) {
 	cniResult, err := rntm.CNIConfig.AddNetwork(ctx, pluginConf, rt)
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to AddNetwork: %v", err)
+		return nil, nil, fmt.Errorf("failed to AddNetwork: %w", err)
 	}
+	klog.FromContext(ctx).V(3).Info("Runtime.AttachedNetwork", "cniResult", cniResult)
+	return networkStatusFromResult(cniResult)
+}
+
+// networkStatusFromResult converts a fresh or recovered ADD result for claim status.
+func networkStatusFromResult(cniResult cnitypes.Result) (*resourcev1.NetworkDeviceData, map[string]any, error) {
 	if cniResult == nil {
 		return nil, nil, fmt.Errorf("cni result is nil")
 	}
 
-	klog.FromContext(ctx).V(3).Info("Runtime.AttachedNetwork", "cniResult", cniResult)
 	// Convert to NetworkDeviceData (minimal info)
 	netData, err := cniResultToNetworkData(cniResult)
 	if err != nil {
@@ -122,40 +131,10 @@ func (rntm *Runtime) AttachNetwork(ctx context.Context, pod *api.PodSandbox, pod
 	return netData, resultMap, nil
 }
 
-// DetachNetworks detaches all network interfaces associated with a given pod.
-// It is typically called during pod teardown to clean up network resources.
-func (rntm *Runtime) DetachNetwork(
-	ctx context.Context,
-	pod *api.PodSandbox,
-	podNetworkNamespace string,
-	deviceConfig *types.PreparedDevice,
-) error {
-	klog.FromContext(ctx).Info("Runtime.DetachNetwork", "deviceConfig", deviceConfig)
-	rt := &libcni.RuntimeConf{
-		ContainerID: pod.Id,
-		NetNS:       podNetworkNamespace,
-		IfName:      deviceConfig.IfName,
-		Args: [][2]string{
-			{"IgnoreUnknown", "true"},
-			{"K8S_POD_NAMESPACE", pod.Namespace},
-			{"K8S_POD_NAME", pod.Name},
-			{"K8S_POD_INFRA_CONTAINER_ID", pod.Id},
-			{"K8S_POD_UID", pod.Uid},
-		},
-	}
-	rawNetConf, err := netattdefclientutils.GetCNIConfigFromSpec(deviceConfig.NetAttachDefConfig, rntm.DriverName)
-	if err != nil {
-		return fmt.Errorf("failed to GetCNIConfigFromSpec: %v", err)
-	}
-
-	pluginConf, err := libcni.NetworkPluginConfFromBytes(rawNetConf)
-	if err != nil {
-		return fmt.Errorf("failed to NetworkPluginConfFromBytes: %v", err)
-	}
-	klog.FromContext(ctx).V(3).Info("Runtime.DetachNetwork", "deviceConfig", deviceConfig)
-	err = rntm.CNIConfig.DelNetwork(ctx, pluginConf, rt)
-	if err != nil {
-		return fmt.Errorf("failed to DelNetwork: %v", err)
+// delNetwork runs CNI DEL with the plugin configuration and sandbox inputs used for ADD.
+func (rntm *Runtime) delNetwork(ctx context.Context, pluginConf *libcni.PluginConfig, rt *libcni.RuntimeConf) error {
+	if err := rntm.CNIConfig.DelNetwork(ctx, pluginConf, rt); err != nil {
+		return fmt.Errorf("failed to DelNetwork: %w", err)
 	}
 
 	return nil

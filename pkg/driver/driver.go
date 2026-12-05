@@ -32,10 +32,9 @@ import (
 	"k8s.io/dynamic-resource-allocation/resourceslice"
 	"k8s.io/klog/v2"
 
-	"github.com/k8snetworkplumbingwg/dra-driver-sriov/pkg/cdi"
 	"github.com/k8snetworkplumbingwg/dra-driver-sriov/pkg/consts"
 	"github.com/k8snetworkplumbingwg/dra-driver-sriov/pkg/devicestate"
-	"github.com/k8snetworkplumbingwg/dra-driver-sriov/pkg/podmanager"
+	"github.com/k8snetworkplumbingwg/dra-driver-sriov/pkg/preparedstate"
 	sriovdratype "github.com/k8snetworkplumbingwg/dra-driver-sriov/pkg/types"
 )
 
@@ -51,13 +50,10 @@ type Driver struct {
 	client             coreclientset.Interface
 	helper             *kubeletplugin.Helper
 	deviceStateManager *devicestate.Manager
-	podManager         *podmanager.PodManager
+	store              *preparedstate.Store
 	healthcheck        *Healthcheck
 	cancelCtx          func(error)
 	config             *sriovdratype.Config
-	cdi                *cdi.Handler
-	// prepareStatusTimeout bounds the claim status writes of one call; zero means the default.
-	prepareStatusTimeout time.Duration
 }
 
 func buildPluginOptions(config *sriovdratype.Config) []kubeletplugin.Option {
@@ -79,17 +75,18 @@ func buildPluginOptions(config *sriovdratype.Config) []kubeletplugin.Option {
 	return pluginOpts
 }
 
-// Start creates a new DRA driver and starts the kubelet plugin. It waits for the plugin to be registered
-// with the kubelet before starting the healthcheck service and publishing the available resources.
-func Start(ctx context.Context, config *sriovdratype.Config, deviceStateManager *devicestate.Manager, podManager *podmanager.PodManager, cdi *cdi.Handler) (*Driver, error) {
+// StartReserved registers the kubelet callbacks against the same store and pod
+// locks used by sandbox callbacks and the status publisher.
+func StartReserved(ctx context.Context, config *sriovdratype.Config, manager *devicestate.Manager, store *preparedstate.Store) (_ *Driver, startErr error) {
+	if err := store.BeginRecovery(config.Flags.NodeName, manager.AttachmentOwner()); err != nil {
+		return nil, err
+	}
 	driver := &Driver{
-		client:               config.K8sClient.Interface,
-		cancelCtx:            config.CancelMainCtx,
-		config:               config,
-		deviceStateManager:   deviceStateManager,
-		podManager:           podManager,
-		cdi:                  cdi,
-		prepareStatusTimeout: config.Flags.PrepareStatusTimeout,
+		store:              store,
+		deviceStateManager: manager,
+		client:             config.K8sClient.Interface,
+		cancelCtx:          config.CancelMainCtx,
+		config:             config,
 	}
 
 	pluginOpts := buildPluginOptions(config)
@@ -99,13 +96,21 @@ func Start(ctx context.Context, config *sriovdratype.Config, deviceStateManager 
 		return nil, err
 	}
 	driver.helper = helper
+	defer func() {
+		if startErr != nil {
+			if driver.healthcheck != nil {
+				driver.healthcheck.Stop(klog.FromContext(ctx))
+			}
+			helper.Stop()
+		}
+	}()
 
 	// Wait for plugin registration to complete
 	if err = waitForRegistration(ctx, helper); err != nil {
 		return nil, err
 	}
 
-	driver.healthcheck, err = startHealthcheck(ctx, config)
+	driver.healthcheck, err = startHealthcheck(ctx, config, driver.store)
 	if err != nil {
 		return nil, fmt.Errorf("start healthcheck: %w", err)
 	}

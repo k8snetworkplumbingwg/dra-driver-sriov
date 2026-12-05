@@ -94,19 +94,18 @@ that cannot be rolled back, which is why it is published last.
 The patch is guarded by the Pod's resource version and retried against a fresh read on
 conflict; concurrent manual edits are preserved.
 
-## Failure and rollback
+## Failure and retry
 
-A claim, CDI, or Multus reconciliation error fails the call and triggers rollback
-for every claim in the batch, including claims prepared by an earlier call.
-If the API server commits the annotation patch and the response is lost, the
-selection can remain on the Pod. Selections published by an earlier prepare
-also remain after rollback. Unprepare removes the claim's CDI spec and device-info.
-If a previous claim still holds a VF, prepare returns an error so the kubelet can
-retry after cleanup. After releasing VFs, rollback and unprepare clear their
-applied status and retry conflicts within the cleanup timeout. Ordinary unprepare
-skips the status write for a claim that is being deleted. A status update failure
-is logged and cleanup continues. The administrator's NAD and its configuration
-outlive the workload.
+If claim preparation, CDI setup or Multus reconciliation fails, the driver
+retains the VF reservations for retry. It queues no new device status for
+the batch until the Pod's network selections have been reconciled. If the
+API server commits a patch but the response is lost, the next prepare reads
+the existing selection and avoids duplicating it.
+
+Unprepare removes the claim's CDI spec and device-info files, restores any
+changed bindings and attempts to clear the claim's applied status. A status
+update failure is logged and cleanup continues. The administrator's NAD and
+its configuration outlive the workload.
 
 ## Observability
 
@@ -114,7 +113,7 @@ The driver writes DP-compatible device-info files (PCI address, RDMA devices whe
 available) for every prepared VF that carries the Multus identity; Multus copies them
 into the Pod's `k8s.v1.cni.cncf.io/network-status`, so each attachment reports its actual
 interface, addresses and PCI device. After the batch succeeds, the driver
-records the applied `VfConfig` in ResourceClaim status.
+publishes the applied `VfConfig` asynchronously in ResourceClaim status.
 
 ## Deployment
 

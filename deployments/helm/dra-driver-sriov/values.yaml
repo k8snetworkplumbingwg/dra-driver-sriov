@@ -60,8 +60,6 @@ kubeletPlugin:
   defaultInterfacePrefix: vfnet
   configurationMode: STANDALONE
   enableDeviceMetadata: false
-  # Time limit for the ResourceClaim status updates of one prepare request (Go duration).
-  prepareStatusTimeout: 10s
   # Host path for CNI plugin binaries. Could also be /var/lib/cni/bin.
   cniBinHostPath: /opt/cni/bin
   sriovCniInit:
@@ -82,8 +80,8 @@ kubeletPlugin:
       securityContext:
         privileged: true
       resources: {}
-      # Port running a gRPC health service checked by a livenessProbe.
-      # Set to a negative value to disable the service and the probe.
+      # A positive port exposes gRPC health on the host and enables probes.
+      # Zero selects a random port without probes. Negative disables both.
       healthcheckPort: -1
 
 # Logging configuration

@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"strings"
 	"time"
@@ -42,6 +43,8 @@ type RawExec struct {
 	version.PluginDecoder
 }
 
+type vfLockKey struct{}
+
 // ExecPlugin executes CNI plugin with given environment/stdin data.
 func (e *RawExec) ExecPlugin(ctx context.Context, pluginPath string, stdinData []byte, environ []string) ([]byte, error) {
 	stdout := &bytes.Buffer{}
@@ -52,6 +55,9 @@ func (e *RawExec) ExecPlugin(ctx context.Context, pluginPath string, stdinData [
 	// c.SysProcAttr = &syscall.SysProcAttr{
 	// 	Chroot: e.ChrootDir,
 	// }
+	if lock, ok := ctx.Value(vfLockKey{}).(*os.File); ok {
+		c.ExtraFiles = []*os.File{lock}
+	}
 	c.Env = environ
 	c.Stdin = bytes.NewBuffer(stdinData)
 	c.Stdout = stdout

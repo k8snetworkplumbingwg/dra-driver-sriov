@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"k8s.io/apimachinery/pkg/api/equality"
+	k8stypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/klog/v2"
 	cdiapi "tags.cncf.io/container-device-interface/pkg/cdi"
 	cdiparser "tags.cncf.io/container-device-interface/pkg/parser"
@@ -96,19 +97,24 @@ func (cdi *Handler) CreateCommonSpecFile() error {
 }
 
 // CreateClaimSpecFile writes the CDI spec for a claim's prepared devices.
-func (cdi *Handler) CreateClaimSpecFile(preparedDevices types.PreparedDevices) error {
-	return cdi.writeClaimSpec(preparedDevices, false)
+func (cdi *Handler) CreateClaimSpecFile(claimUID k8stypes.UID, preparedDevices types.PreparedDevices) error {
+	return cdi.writeClaimSpec(claimUID, preparedDevices, false)
 }
 
 // EnsureClaimSpecFile reuses a cached claim's CDI spec if its devices and edits match.
-func (cdi *Handler) EnsureClaimSpecFile(preparedDevices types.PreparedDevices) error {
-	return cdi.writeClaimSpec(preparedDevices, true)
+func (cdi *Handler) EnsureClaimSpecFile(claimUID k8stypes.UID, preparedDevices types.PreparedDevices) error {
+	return cdi.writeClaimSpec(claimUID, preparedDevices, true)
 }
 
 // writeClaimSpec builds a claim spec and reuses a matching file when reuse is true.
-func (cdi *Handler) writeClaimSpec(preparedDevices types.PreparedDevices, reuse bool) error {
-	claimUID := string(preparedDevices[0].ClaimNamespacedName.UID)
-	specName := cdiapi.GenerateTransientSpecName(cdiVendor, cdiClass, claimUID)
+func (cdi *Handler) writeClaimSpec(claimUID k8stypes.UID, preparedDevices types.PreparedDevices, reuse bool) error {
+	if claimUID == "" {
+		return fmt.Errorf("claim CDI spec requires a claim UID")
+	}
+	if len(preparedDevices) == 0 {
+		return fmt.Errorf("claim %q CDI spec requires at least one device", claimUID)
+	}
+	specName := cdiapi.GenerateTransientSpecName(cdiVendor, cdiClass, string(claimUID))
 
 	spec := &cdispec.Spec{
 		Kind:    cdiKind,

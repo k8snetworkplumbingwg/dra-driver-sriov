@@ -9,16 +9,10 @@ import (
 	. "github.com/onsi/gomega"
 	"go.uber.org/mock/gomock"
 
-	resourceapi "k8s.io/api/resource/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime"
 	drapbv1 "k8s.io/kubelet/pkg/apis/dra/v1beta1"
 
-	netattdefv1 "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
 	nettypes "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
 
-	configapi "github.com/k8snetworkplumbingwg/dra-driver-sriov/pkg/api/virtualfunction/v1alpha1"
-	"github.com/k8snetworkplumbingwg/dra-driver-sriov/pkg/cdi"
 	"github.com/k8snetworkplumbingwg/dra-driver-sriov/pkg/consts"
 	"github.com/k8snetworkplumbingwg/dra-driver-sriov/pkg/host"
 	mock_host "github.com/k8snetworkplumbingwg/dra-driver-sriov/pkg/host/mock"
@@ -37,12 +31,17 @@ type deviceInfoSaveCall struct {
 }
 
 type fakeDeviceInfoUtils struct {
+	existing   *nettypes.DeviceInfo
 	cleanCalls []deviceInfoCleanCall
 	saveCalls  []deviceInfoSaveCall
 	cleanErrs  []error
 	saveErrs   []error
 	cleanErr   error
 	saveErr    error
+}
+
+func (f *fakeDeviceInfoUtils) LoadDeviceInfoFromDP(resourceName, deviceID string) (*nettypes.DeviceInfo, error) {
+	return f.existing, nil
 }
 
 // CleanDeviceInfoForDP records cleanup calls for assertions.
@@ -84,6 +83,19 @@ var _ = Describe("DeviceInfo compatibility", Serial, func() {
 	AfterEach(func() {
 		host.Helpers = origHelpers
 		mockCtrl.Finish()
+	})
+
+	It("keeps matching device-info in place and restores the saved RDMA name when missing", func() {
+		vf := &drasriovtypes.PreparedDevice{PciAddress: "0000:01:00.1", MultusResourceName: "intel.com/sriov", MultusDeviceID: "vf", ReservedRDMADevice: new("mlx5_0")}
+		files := &fakeDeviceInfoUtils{existing: &nettypes.DeviceInfo{Type: nettypes.DeviceInfoTypePCI, Version: nettypes.DeviceInfoVersion, Pci: &nettypes.PciDevice{PciAddress: vf.PciAddress, RdmaDevice: "mlx5_0"}}}
+		manager := &Manager{deviceInfoStore: files}
+		Expect(manager.saveDeviceInfoForPreparedDevice(vf)).To(Succeed())
+		Expect(files.cleanCalls).To(BeEmpty())
+		Expect(files.saveCalls).To(BeEmpty())
+		files.existing = nil
+		Expect(manager.saveDeviceInfoForPreparedDevice(vf)).To(Succeed())
+		Expect(files.saveCalls).To(HaveLen(1))
+		Expect(files.saveCalls[0].devInfo.Pci.RdmaDevice).To(Equal("mlx5_0"))
 	})
 
 	It("saves PCI device-info without RDMA details when no RDMA devices are present", func() {
@@ -263,272 +275,6 @@ var _ = Describe("DeviceInfo compatibility", Serial, func() {
 		Expect(fakeUtils.saveCalls).To(HaveLen(1))
 	})
 
-	It("returns error from PrepareDevicesForClaim when device-info sync fails in MULTUS mode", func() {
-		fakeUtils := &fakeDeviceInfoUtils{saveErr: fmt.Errorf("save failed")}
-		cdiHandler, err := cdi.NewHandler(GinkgoT().TempDir())
-		Expect(err).NotTo(HaveOccurred())
-		manager := &Manager{
-			cdi:               cdiHandler,
-			deviceInfoStore:   fakeUtils,
-			configurationMode: string(consts.ConfigurationModeMultus),
-			allocatable: drasriovtypes.AllocatableDevices{
-				"device1": {
-					Name: "device1",
-					Attributes: map[resourceapi.QualifiedName]resourceapi.DeviceAttribute{
-						consts.AttributePciAddress:         {StringValue: new("0000:01:00.1")},
-						consts.AttributeMultusResourceName: {StringValue: new("intel.com/sriov")},
-						consts.AttributeMultusDeviceID:     {StringValue: new("0000:01:00.1")},
-					},
-				},
-			},
-		}
-
-		mockHost.EXPECT().BindDeviceDriver("0000:01:00.1", gomock.Any()).Return("ixgbevf", nil)
-		mockHost.EXPECT().GetVFIODeviceFile("0000:01:00.1").Return("/dev/vfio/1", "/dev/vfio/1", nil)
-		// iommuAvailable is false (zero value), so GetVFIOCdevPath is not probed for.
-		mockHost.EXPECT().GetRDMADevicesForPCI("0000:01:00.1").Return([]string{})
-		mockHost.EXPECT().RestoreDeviceDriver("0000:01:00.1", "ixgbevf").Return(nil)
-
-		encodedConfig := []byte(`{"apiVersion":"sriovnetwork.k8snetworkplumbingwg.io/v1alpha1","kind":"VfConfig","driver":"vfio-pci"}`)
-
-		claim := &resourceapi.ResourceClaim{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      "test-claim",
-				Namespace: "test-ns",
-				UID:       "claim-uid",
-			},
-			Status: resourceapi.ResourceClaimStatus{
-				Allocation: &resourceapi.AllocationResult{
-					Devices: resourceapi.DeviceAllocationResult{
-						Results: []resourceapi.DeviceRequestAllocationResult{
-							{Driver: consts.DriverName, Device: "device1", Request: "req1", Pool: "pool1"},
-						},
-						Config: []resourceapi.DeviceAllocationConfiguration{
-							{
-								Source:   resourceapi.AllocationConfigSourceClass,
-								Requests: []string{"req1"},
-								DeviceConfiguration: resourceapi.DeviceConfiguration{
-									Opaque: &resourceapi.OpaqueDeviceConfiguration{
-										Driver: consts.DriverName,
-										Parameters: runtime.RawExtension{
-											Raw: encodedConfig,
-										},
-									},
-								},
-							},
-						},
-					},
-				},
-				ReservedFor: []resourceapi.ResourceClaimConsumerReference{
-					{UID: "pod-uid"},
-				},
-			},
-		}
-
-		ifNameIndex := 0
-		_, err = manager.PrepareDevicesForClaim(context.Background(), &ifNameIndex, claim)
-		Expect(err).To(HaveOccurred())
-		Expect(err.Error()).To(ContainSubstring("unable to create device-info files for claim"))
-	})
-
-	It("skips device-info sync in PrepareDevicesForClaim when configuration mode is not MULTUS", func() {
-		fakeUtils := &fakeDeviceInfoUtils{saveErr: fmt.Errorf("save failed")}
-		cdiHandler, err := cdi.NewHandler(GinkgoT().TempDir())
-		Expect(err).NotTo(HaveOccurred())
-		netAttachDef := &netattdefv1.NetworkAttachmentDefinition{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      "test-net",
-				Namespace: "test-ns",
-			},
-			Spec: netattdefv1.NetworkAttachmentDefinitionSpec{
-				Config: `{"cniVersion":"0.3.1","type":"sriov"}`,
-			},
-		}
-		k8sClientManager := newTestManagerWithK8sClient(netAttachDef)
-		encodedConfig := []byte(`{"apiVersion":"sriovnetwork.k8snetworkplumbingwg.io/v1alpha1","kind":"VfConfig","netAttachDefName":"test-net"}`)
-
-		manager := &Manager{
-			k8sClient:         k8sClientManager.k8sClient,
-			cdi:               cdiHandler,
-			deviceInfoStore:   fakeUtils,
-			configurationMode: string(consts.ConfigurationModeStandalone),
-			allocatable: drasriovtypes.AllocatableDevices{
-				"device1": {
-					Name: "device1",
-					Attributes: map[resourceapi.QualifiedName]resourceapi.DeviceAttribute{
-						consts.AttributePciAddress:         {StringValue: new("0000:01:00.1")},
-						consts.AttributeMultusResourceName: {StringValue: new("intel.com/sriov")},
-						consts.AttributeMultusDeviceID:     {StringValue: new("0000:01:00.1")},
-					},
-				},
-			},
-		}
-
-		mockHost.EXPECT().BindDeviceDriver("0000:01:00.1", gomock.Any()).Return("", nil)
-
-		claim := &resourceapi.ResourceClaim{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      "test-claim",
-				Namespace: "test-ns",
-				UID:       "claim-uid",
-			},
-			Status: resourceapi.ResourceClaimStatus{
-				Allocation: &resourceapi.AllocationResult{
-					Devices: resourceapi.DeviceAllocationResult{
-						Results: []resourceapi.DeviceRequestAllocationResult{
-							{Driver: consts.DriverName, Device: "device1", Request: "req1", Pool: "pool1"},
-						},
-						Config: []resourceapi.DeviceAllocationConfiguration{
-							{
-								Source:   resourceapi.AllocationConfigSourceClass,
-								Requests: []string{"req1"},
-								DeviceConfiguration: resourceapi.DeviceConfiguration{
-									Opaque: &resourceapi.OpaqueDeviceConfiguration{
-										Driver: consts.DriverName,
-										Parameters: runtime.RawExtension{
-											Raw: encodedConfig,
-										},
-									},
-								},
-							},
-						},
-					},
-				},
-				ReservedFor: []resourceapi.ResourceClaimConsumerReference{
-					{UID: "pod-uid"},
-				},
-			},
-		}
-
-		ifNameIndex := 0
-		_, err = manager.PrepareDevicesForClaim(context.Background(), &ifNameIndex, claim)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(fakeUtils.saveCalls).To(BeEmpty())
-	})
-
-	It("cleans device-info files during Unprepare", func() {
-		fakeUtils := &fakeDeviceInfoUtils{}
-		cdiHandler, err := cdi.NewHandler(GinkgoT().TempDir())
-		Expect(err).NotTo(HaveOccurred())
-
-		manager := &Manager{
-			cdi:               cdiHandler,
-			deviceInfoStore:   fakeUtils,
-			configurationMode: string(consts.ConfigurationModeMultus),
-		}
-
-		preparedDevices := drasriovtypes.PreparedDevices{
-			&drasriovtypes.PreparedDevice{
-				Device: drapbv1.Device{
-					DeviceName: "0000-01-00-4",
-				},
-				PciAddress:         "0000:01:00.4",
-				MultusResourceName: "intel.com/sriov",
-				MultusDeviceID:     "0000:01:00.4",
-				PodUID:             "pod-uid",
-				Config:             &configapi.VfConfig{},
-			},
-		}
-
-		err = manager.Unprepare("claim-uid", preparedDevices)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(fakeUtils.cleanCalls).To(HaveLen(1))
-		Expect(fakeUtils.cleanCalls[0].resourceName).To(Equal("intel.com/sriov"))
-		Expect(fakeUtils.cleanCalls[0].deviceID).To(Equal("0000:01:00.4"))
-	})
-
-	It("returns error when device-info cleanup fails during Unprepare in MULTUS mode", func() {
-		fakeUtils := &fakeDeviceInfoUtils{cleanErr: fmt.Errorf("clean failed")}
-		cdiHandler, err := cdi.NewHandler(GinkgoT().TempDir())
-		Expect(err).NotTo(HaveOccurred())
-
-		manager := &Manager{
-			cdi:               cdiHandler,
-			deviceInfoStore:   fakeUtils,
-			configurationMode: string(consts.ConfigurationModeMultus),
-		}
-		preparedDevices := drasriovtypes.PreparedDevices{
-			&drasriovtypes.PreparedDevice{
-				Device: drapbv1.Device{
-					DeviceName: "0000-01-00-5",
-				},
-				PciAddress:         "0000:01:00.5",
-				MultusResourceName: "intel.com/sriov",
-				MultusDeviceID:     "0000:01:00.5",
-				PodUID:             "pod-uid",
-				Config:             &configapi.VfConfig{},
-			},
-		}
-
-		err = manager.Unprepare("claim-uid", preparedDevices)
-		Expect(err).To(HaveOccurred())
-		Expect(err.Error()).To(ContainSubstring("unable to clean device-info files for claim"))
-	})
-
-	It("skips device-info sync wrapper when configuration mode is not MULTUS", func() {
-		fakeUtils := &fakeDeviceInfoUtils{}
-		manager := &Manager{
-			deviceInfoStore:   fakeUtils,
-			configurationMode: string(consts.ConfigurationModeStandalone),
-		}
-		preparedDevice := &drasriovtypes.PreparedDevice{
-			Device: drapbv1.Device{
-				DeviceName: "0000-01-00-7",
-			},
-			PciAddress:         "0000:01:00.7",
-			MultusResourceName: "intel.com/sriov",
-			MultusDeviceID:     "0000:01:00.7",
-		}
-
-		err := manager.syncDeviceInfoFilesForPreparedDevicesIfNeeded(context.Background(), drasriovtypes.PreparedDevices{preparedDevice})
-		Expect(err).NotTo(HaveOccurred())
-		Expect(fakeUtils.cleanCalls).To(BeEmpty())
-		Expect(fakeUtils.saveCalls).To(BeEmpty())
-	})
-
-	It("uses device-info sync wrapper when configuration mode is MULTUS", func() {
-		fakeUtils := &fakeDeviceInfoUtils{}
-		manager := &Manager{
-			deviceInfoStore:   fakeUtils,
-			configurationMode: string(consts.ConfigurationModeMultus),
-		}
-		preparedDevice := &drasriovtypes.PreparedDevice{
-			Device: drapbv1.Device{
-				DeviceName: "0000-01-00-8",
-			},
-			PciAddress:         "0000:01:00.8",
-			MultusResourceName: "intel.com/sriov",
-			MultusDeviceID:     "0000:01:00.8",
-		}
-
-		mockHost.EXPECT().GetRDMADevicesForPCI("0000:01:00.8").Return([]string{})
-
-		err := manager.syncDeviceInfoFilesForPreparedDevicesIfNeeded(context.Background(), drasriovtypes.PreparedDevices{preparedDevice})
-		Expect(err).NotTo(HaveOccurred())
-		Expect(fakeUtils.cleanCalls).To(HaveLen(1))
-		Expect(fakeUtils.saveCalls).To(HaveLen(1))
-	})
-
-	It("skips device-info cleanup wrapper when configuration mode is not MULTUS", func() {
-		fakeUtils := &fakeDeviceInfoUtils{}
-		manager := &Manager{
-			deviceInfoStore:   fakeUtils,
-			configurationMode: string(consts.ConfigurationModeStandalone),
-		}
-		preparedDevice := &drasriovtypes.PreparedDevice{
-			Device: drapbv1.Device{
-				DeviceName: "0000-01-00-9",
-			},
-			PciAddress:         "0000:01:00.9",
-			MultusResourceName: "intel.com/sriov",
-			MultusDeviceID:     "0000:01:00.9",
-		}
-
-		err := manager.cleanDeviceInfoFilesForPreparedDevicesIfNeeded(context.Background(), drasriovtypes.PreparedDevices{preparedDevice})
-		Expect(err).NotTo(HaveOccurred())
-		Expect(fakeUtils.cleanCalls).To(BeEmpty())
-	})
-
 	It("returns aggregated errors when cleanup gets invalid entries and cleanup failures", func() {
 		fakeUtils := &fakeDeviceInfoUtils{cleanErr: fmt.Errorf("clean failed")}
 		manager := &Manager{
@@ -550,33 +296,5 @@ var _ = Describe("DeviceInfo compatibility", Serial, func() {
 		Expect(err).To(HaveOccurred())
 		Expect(err.Error()).To(ContainSubstring("prepared device is nil"))
 		Expect(err.Error()).To(ContainSubstring("failed to clean device-info"))
-	})
-
-	It("skips device-info cleanup through Unprepare when configuration mode is not MULTUS", func() {
-		fakeUtils := &fakeDeviceInfoUtils{}
-		cdiHandler, err := cdi.NewHandler(GinkgoT().TempDir())
-		Expect(err).NotTo(HaveOccurred())
-		manager := &Manager{
-			cdi:               cdiHandler,
-			deviceInfoStore:   fakeUtils,
-			configurationMode: string(consts.ConfigurationModeStandalone),
-		}
-
-		preparedDevices := drasriovtypes.PreparedDevices{
-			&drasriovtypes.PreparedDevice{
-				Device: drapbv1.Device{
-					DeviceName: "0000-01-00-a",
-				},
-				PciAddress:         "0000:01:00.1",
-				MultusResourceName: "intel.com/sriov",
-				MultusDeviceID:     "0000:01:00.1",
-				PodUID:             "pod-uid",
-				Config:             &configapi.VfConfig{},
-			},
-		}
-
-		err = manager.Unprepare("claim-uid", preparedDevices)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(fakeUtils.cleanCalls).To(BeEmpty())
 	})
 })

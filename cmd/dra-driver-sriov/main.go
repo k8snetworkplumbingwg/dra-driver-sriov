@@ -25,7 +25,7 @@ import (
 	"github.com/k8snetworkplumbingwg/dra-driver-sriov/pkg/driver"
 	"github.com/k8snetworkplumbingwg/dra-driver-sriov/pkg/flags"
 	"github.com/k8snetworkplumbingwg/dra-driver-sriov/pkg/nri"
-	"github.com/k8snetworkplumbingwg/dra-driver-sriov/pkg/podmanager"
+	"github.com/k8snetworkplumbingwg/dra-driver-sriov/pkg/preparedstate"
 	"github.com/k8snetworkplumbingwg/dra-driver-sriov/pkg/types"
 
 	sriovdrav1alpha1 "github.com/k8snetworkplumbingwg/dra-driver-sriov/pkg/api/sriovdra/v1alpha1"
@@ -113,13 +113,6 @@ func newApp() *cli.App {
 			Destination: &flagsOptions.ConfigurationMode,
 			EnvVars:     []string{"CONFIGURATION_MODE"},
 		},
-		&cli.DurationFlag{
-			Name:        "prepare-status-timeout",
-			Usage:       "Time limit for the ResourceClaim status updates of one prepare request, for example 10s. Time spent preparing the devices is not counted.",
-			Value:       consts.DefaultPrepareStatusTimeout,
-			Destination: &flagsOptions.PrepareStatusTimeout,
-			EnvVars:     []string{"PREPARE_STATUS_TIMEOUT"},
-		},
 	}
 	cliFlags = append(cliFlags, flagsOptions.KubeClientConfig.Flags()...)
 	cliFlags = append(cliFlags, flagsOptions.LoggingConfig.Flags()...)
@@ -133,9 +126,6 @@ func newApp() *cli.App {
 		Before: func(c *cli.Context) error {
 			if c.Args().Len() > 0 {
 				return fmt.Errorf("arguments not supported: %v", c.Args().Slice())
-			}
-			if flagsOptions.PrepareStatusTimeout <= 0 {
-				return fmt.Errorf("prepare-status-timeout must be positive, got %v", flagsOptions.PrepareStatusTimeout)
 			}
 			return flagsOptions.LoggingConfig.Apply()
 		},
@@ -185,6 +175,7 @@ func RunPlugin(ctx context.Context, config *types.Config) error {
 	ctx, stop := signal.NotifyContext(ctx, syscall.SIGHUP, syscall.SIGINT, syscall.SIGTERM, syscall.SIGQUIT)
 	defer stop()
 	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
 	config.CancelMainCtx = cancel
 
 	cdiHandler, err := cdi.NewHandler(config.Flags.CdiRoot)
@@ -198,17 +189,24 @@ func RunPlugin(ctx context.Context, config *types.Config) error {
 		return err
 	}
 
-	// create pod manager
-	podManager, err := podmanager.NewPodManager(config)
+	resourcePolicyController := controller.NewSriovResourcePolicyReconciler(config.K8sClient.Client, config.Flags.NodeName, config.Flags.Namespace, deviceStateManager)
+	cniRuntime := cni.New(consts.DriverName, []string{"/opt/cni/bin"})
+	nodeState, err := preparedstate.OpenNodeState(config.DriverPluginPath(), checkpointMigration(ctx, config, deviceStateManager, cniRuntime, resourcePolicyController))
 	if err != nil {
-		return err
+		return fmt.Errorf("open prepared-state database: %w", err)
 	}
+	defer nodeState.Close()
 
-	// start driver
-	dvr, err := driver.Start(ctx, config, deviceStateManager, podManager, cdiHandler)
+	dvr, err := driver.StartReserved(ctx, config, deviceStateManager, nodeState.Store)
 	if err != nil {
 		return fmt.Errorf("failed to start DRA driver: %w", err)
 	}
+	defer func() {
+		cancel(nil)
+		if err := dvr.Shutdown(logger); err != nil {
+			logger.Error(err, "Unable to cleanly shutdown driver")
+		}
+	}()
 
 	// Set up the republish callback so the device state manager can trigger resource republishing
 	deviceStateManager.SetRepublishCallback(dvr.PublishResources)
@@ -245,8 +243,7 @@ func RunPlugin(ctx context.Context, config *types.Config) error {
 		return fmt.Errorf("failed to create controller manager: %w", err)
 	}
 
-	// create and setup resource policy controller
-	resourcePolicyController := controller.NewSriovResourcePolicyReconciler(config.K8sClient.Client, config.Flags.NodeName, config.Flags.Namespace, deviceStateManager)
+	// set up resource policy watches
 	if err := resourcePolicyController.SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("failed to setup resource policy controller: %w", err)
 	}
@@ -269,13 +266,10 @@ func RunPlugin(ctx context.Context, config *types.Config) error {
 	}
 	logger.Info("Cache synced")
 
-	// create cni runtime
-	cniRuntime := cni.New(consts.DriverName, []string{"/opt/cni/bin"})
-
 	// register to NRI unless MULTUS mode is set
 	var nriPlugin *nri.Plugin
 	if consts.IsStandaloneMode(config.Flags.ConfigurationMode) {
-		nriPlugin, err = nri.NewNRIPlugin(config, podManager, cniRuntime, dvr)
+		nriPlugin, err = nri.NewReservedNRIPlugin(config, nodeState.Store, cniRuntime, dvr)
 		if err != nil {
 			return fmt.Errorf("failed to create NRI plugin: %w", err)
 		}
@@ -283,11 +277,17 @@ func RunPlugin(ctx context.Context, config *types.Config) error {
 		if err != nil {
 			return fmt.Errorf("failed to start NRI plugin: %w", err)
 		}
+		defer nriPlugin.Stop()
 		logger.Info("NRI plugin started")
 	} else {
 		logger.Info("NRI plugin disabled due to MULTUS configuration mode")
+		stopPublisher := startMultusClaimStatusPublisher(ctx, config, nodeState.Store)
+		defer stopPublisher()
 	}
 
+	if err := dvr.RecoverPreparedClaims(ctx); err != nil && ctx.Err() == nil {
+		return fmt.Errorf("recover prepared claims: %w", err)
+	}
 	<-ctx.Done()
 	// restore default signal behavior as soon as possible in case graceful
 	// shutdown gets stuck.
@@ -298,14 +298,21 @@ func RunPlugin(ctx context.Context, config *types.Config) error {
 		logger.Error(err, "error from context")
 	}
 	logger.V(1).Info("Shutting down")
-	if nriPlugin != nil {
-		nriPlugin.Stop()
-	}
-	err = dvr.Shutdown(logger)
-	if err != nil {
-		logger.Error(err, "Unable to cleanly shutdown driver")
-	}
-	logger.V(1).Info("Successful driver shutdown")
-
 	return nil
+}
+
+// startMultusClaimStatusPublisher publishes queued bbolt updates to ResourceClaims
+// in Multus mode, where NRI is disabled. The returned function stops the worker
+// and waits for it to finish using the store.
+func startMultusClaimStatusPublisher(ctx context.Context, config *types.Config, store *preparedstate.Store) func() {
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		store.RunStatusPublisher(ctx, config.K8sClient.ResourceV1())
+	}()
+	return func() {
+		cancel()
+		<-done
+	}
 }

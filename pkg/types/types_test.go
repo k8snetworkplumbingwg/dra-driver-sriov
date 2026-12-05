@@ -18,6 +18,22 @@ import (
 )
 
 var _ = Describe("Types", func() {
+	DescribeTable("IsPCIAddress", func(address string, valid bool) {
+		Expect(draTypes.IsPCIAddress(address)).To(Equal(valid))
+	},
+		Entry("minimum address", "0000:00:00.0", true),
+		Entry("maximum address", "ffff:ff:1f.7", true),
+		Entry("mixed-case hexadecimal", "aBcD:0F:1A.3", true),
+		Entry("empty address", "", false),
+		Entry("missing domain", "01:00.0", false),
+		Entry("short bus", "0000:1:00.0", false),
+		Entry("non-hexadecimal digit", "0000:0g:00.0", false),
+		Entry("device above 31", "0000:01:20.0", false),
+		Entry("function above 7", "0000:01:00.8", false),
+		Entry("wrong function separator", "0000:01:00:0", false),
+		Entry("trailing whitespace", "0000:01:00.0 ", false),
+	)
+
 	Context("AddDeviceIDToNetConf", func() {
 		It("should add deviceID to valid JSON config", func() {
 			originalConfig := `{"type": "sriov", "name": "mynet"}`
@@ -133,69 +149,30 @@ var _ = Describe("Types", func() {
 		var checkpoint *draTypes.Checkpoint
 
 		BeforeEach(func() {
-			checkpoint = draTypes.NewCheckpoint()
+			checkpoint = draTypes.NewCheckpointForTest()
 		})
 
-		It("should create new checkpoint with correct structure", func() {
-			Expect(checkpoint).NotTo(BeNil())
-			Expect(uint64(checkpoint.Checksum)).To(Equal(uint64(0)))
-			Expect(checkpoint.V1).NotTo(BeNil())
-			Expect(checkpoint.V1.PreparedClaimsByPodUID).NotTo(BeNil())
-			Expect(len(checkpoint.V1.PreparedClaimsByPodUID)).To(Equal(0))
-		})
-
-		It("should marshal and unmarshal checkpoint correctly", func() {
-			// Add some test data
+		It("verifies the checksum and preserves the prepared claims", func() {
 			podUID := types.UID("test-pod-uid")
 			claimUID := types.UID("test-claim-uid")
+			checkpoint.V1.PreparedClaimsByPodUID[podUID] = draTypes.PreparedDevicesByClaimID{claimUID: {}}
 
-			checkpoint.V1.PreparedClaimsByPodUID[podUID] = make(draTypes.PreparedDevicesByClaimID)
-			checkpoint.V1.PreparedClaimsByPodUID[podUID][claimUID] = draTypes.PreparedDevices{}
-
-			// Marshal
-			data, err := checkpoint.MarshalCheckpoint()
+			data, err := draTypes.MarshalCheckpointForTest(checkpoint)
 			Expect(err).NotTo(HaveOccurred())
-			Expect(len(data)).To(BeNumerically(">", 0))
-
-			// Unmarshal to new checkpoint
-			newCheckpoint := draTypes.NewCheckpoint()
-			err = newCheckpoint.UnmarshalCheckpoint(data)
-			Expect(err).NotTo(HaveOccurred())
-
-			// Verify data is preserved
-			Expect(newCheckpoint.V1.PreparedClaimsByPodUID).To(HaveKey(podUID))
-			Expect(newCheckpoint.V1.PreparedClaimsByPodUID[podUID]).To(HaveKey(claimUID))
-		})
-
-		It("should verify checksum correctly", func() {
-			// Add some test data
-			podUID := types.UID("test-pod-uid")
-			claimUID := types.UID("test-claim-uid")
-
-			checkpoint.V1.PreparedClaimsByPodUID[podUID] = make(draTypes.PreparedDevicesByClaimID)
-			checkpoint.V1.PreparedClaimsByPodUID[podUID][claimUID] = draTypes.PreparedDevices{}
-
-			// Marshal to calculate checksum
-			data, err := checkpoint.MarshalCheckpoint()
-			Expect(err).NotTo(HaveOccurred())
-
-			// Unmarshal and verify checksum
-			verifyCheckpoint := &draTypes.Checkpoint{}
-			err = verifyCheckpoint.UnmarshalCheckpoint(data)
-			Expect(err).NotTo(HaveOccurred())
-
-			err = verifyCheckpoint.VerifyChecksum()
-			Expect(err).NotTo(HaveOccurred())
+			var loaded draTypes.Checkpoint
+			Expect(json.Unmarshal(data, &loaded)).To(Succeed())
+			Expect(loaded.VerifyChecksum()).To(Succeed())
+			Expect(loaded.V1.PreparedClaimsByPodUID[podUID]).To(HaveKey(claimUID))
 		})
 
 		It("should detect corrupted checksum", func() {
 			// Marshal with correct checksum
-			data, err := checkpoint.MarshalCheckpoint()
+			data, err := draTypes.MarshalCheckpointForTest(checkpoint)
 			Expect(err).NotTo(HaveOccurred())
 
 			// Unmarshal
 			corruptCheckpoint := &draTypes.Checkpoint{}
-			err = corruptCheckpoint.UnmarshalCheckpoint(data)
+			err = json.Unmarshal(data, corruptCheckpoint)
 			Expect(err).NotTo(HaveOccurred())
 
 			// Corrupt the data by modifying it
@@ -210,11 +187,11 @@ var _ = Describe("Types", func() {
 		})
 
 		It("should handle empty checkpoint marshal/unmarshal", func() {
-			data, err := checkpoint.MarshalCheckpoint()
+			data, err := draTypes.MarshalCheckpointForTest(checkpoint)
 			Expect(err).NotTo(HaveOccurred())
 
 			newCheckpoint := &draTypes.Checkpoint{}
-			err = newCheckpoint.UnmarshalCheckpoint(data)
+			err = json.Unmarshal(data, newCheckpoint)
 			Expect(err).NotTo(HaveOccurred())
 
 			err = newCheckpoint.VerifyChecksum()
@@ -224,19 +201,12 @@ var _ = Describe("Types", func() {
 			Expect(len(newCheckpoint.V1.PreparedClaimsByPodUID)).To(Equal(0))
 		})
 
-		It("should handle invalid JSON in unmarshal", func() {
-			invalidJSON := []byte("invalid json")
-
-			err := checkpoint.UnmarshalCheckpoint(invalidJSON)
-			Expect(err).To(HaveOccurred())
-		})
-
 		It("loads a checkpoint written before ShareID existed", func() {
 			// The format before ShareID: the same JSON without the key, checksummed
 			// over that body. It must still load after an upgrade.
 			podUID := types.UID("pod-1")
 			claimUID := types.UID("claim-1")
-			src := draTypes.NewCheckpoint()
+			src := draTypes.NewCheckpointForTest()
 			src.V1.PreparedClaimsByPodUID[podUID] = draTypes.PreparedDevicesByClaimID{
 				claimUID: draTypes.PreparedDevices{{
 					Device: drapbv1.Device{PoolName: "pool-a", DeviceName: "dev-a"},
@@ -251,8 +221,8 @@ var _ = Describe("Types", func() {
 			stored := bytes.Replace(body, []byte(`"checksum":0`),
 				[]byte(fmt.Sprintf(`"checksum":%d`, uint64(checksum.New(body)))), 1)
 
-			loaded := draTypes.NewCheckpoint()
-			Expect(loaded.UnmarshalCheckpoint(stored)).To(Succeed())
+			var loaded draTypes.Checkpoint
+			Expect(json.Unmarshal(stored, &loaded)).To(Succeed())
 			Expect(loaded.VerifyChecksum()).To(Succeed())
 
 			device := loaded.V1.PreparedClaimsByPodUID[podUID][claimUID][0]
@@ -276,22 +246,6 @@ var _ = Describe("Types", func() {
 
 			preparedByPodUID := make(draTypes.PreparedClaimsByPodUID)
 			Expect(preparedByPodUID).NotTo(BeNil())
-
-			var networkDataList draTypes.NetworkDataChanStructList
-			Expect(networkDataList).To(BeEmpty())
-		})
-
-		It("should allow proper usage of NetworkDataChanStruct", func() {
-			networkData := &draTypes.NetworkDataChanStruct{
-				PreparedDevice:    nil, // Would be actual PreparedDevice in real usage
-				NetworkDeviceData: nil, // Would be actual NetworkDeviceData in real usage
-			}
-			Expect(networkData).NotTo(BeNil())
-
-			// Test that it can be added to the list
-			var networkDataList draTypes.NetworkDataChanStructList
-			networkDataList = append(networkDataList, networkData)
-			Expect(len(networkDataList)).To(Equal(1))
 		})
 	})
 
@@ -317,31 +271,12 @@ var _ = Describe("Types", func() {
 				},
 			}
 
-			device := prepared.ToKubeletPluginDevice(nil)
+			device := prepared.ToKubeletPluginDevice()
 			Expect(device.Metadata).NotTo(BeNil())
 			Expect(device.Metadata.NetworkData).To(BeNil())
 			Expect(device.Metadata.Attributes).To(HaveKey(consts.AttributePciAddress))
 			Expect(device.Metadata.Attributes).To(HaveKey(consts.AttributeInterfaceName))
 			Expect(*device.Metadata.Attributes[consts.AttributeInterfaceName].StringValue).To(Equal("vfnet0"))
-		})
-
-		It("preserves network data when provided", func() {
-			prepared := &draTypes.PreparedDevice{
-				Device: drapbv1.Device{
-					RequestNames: []string{"request-a"},
-					PoolName:     "pool-a",
-					DeviceName:   "dev-a",
-					CdiDeviceIds: []string{"cdi-a"},
-				},
-			}
-			networkData := &resourceapi.NetworkDeviceData{
-				InterfaceName: "net1",
-				IPs:           []string{"10.10.0.10/24"},
-			}
-
-			device := prepared.ToKubeletPluginDevice(networkData)
-			Expect(device.Metadata).NotTo(BeNil())
-			Expect(device.Metadata.NetworkData).To(Equal(networkData))
 		})
 
 		It("reuses persisted network data when re-preparing", func() {
@@ -359,7 +294,7 @@ var _ = Describe("Types", func() {
 				NetworkDeviceData: stored,
 			}
 
-			device := prepared.ToKubeletPluginDevice(nil)
+			device := prepared.ToKubeletPluginDevice()
 			Expect(device.Metadata).NotTo(BeNil())
 			Expect(device.Metadata.NetworkData).To(Equal(stored))
 		})

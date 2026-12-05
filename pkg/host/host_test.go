@@ -409,6 +409,12 @@ var _ = Describe("Host", func() {
 				Expect(driver).To(Equal("ixgbe"))
 			})
 
+			It("returns an inspection error when the PCI device is missing", func() {
+				tearDown = fs.Use()
+				_, err := h.GetDriverByBusAndDevice("0000:01:00.0")
+				Expect(err).To(MatchError(os.ErrNotExist))
+			})
+
 			It("should return empty string when driver link does not exist", func() {
 				fs.Dirs = []string{
 					"sys/bus/pci/devices/0000:01:00.0",
@@ -420,6 +426,23 @@ var _ = Describe("Host", func() {
 				Expect(driver).To(BeEmpty())
 			})
 		})
+
+		DescribeTable("clears an interrupted driver override during restoration", func(bound bool) {
+			const dir = "sys/bus/pci/devices/0000:01:00.0"
+			const drivers = "sys/bus/pci/drivers/vfio-pci"
+			fs.Dirs = []string{dir, drivers}
+			fs.Files = map[string][]byte{dir + "/driver_override": []byte("vfio-pci")}
+			if bound {
+				fs.Symlinks = map[string]string{dir + "/driver": "../../drivers/vfio-pci"}
+				fs.Files[drivers+"/unbind"] = nil
+			}
+			tearDown = fs.Use()
+			Expect(h.RestoreDeviceDriver("0000:01:00.0", "")).To(Succeed())
+			Expect(os.ReadFile(fs.RootDir + "/" + dir + "/driver_override")).To(Equal([]byte{0}))
+			if bound {
+				Expect(os.ReadFile(fs.RootDir + "/" + drivers + "/unbind")).To(Equal([]byte("0000:01:00.0")))
+			}
+		}, Entry("before binding", false), Entry("after binding", true))
 
 		Context("BindDeviceDriver", func() {
 			It("should do nothing when config.Driver is empty", func() {

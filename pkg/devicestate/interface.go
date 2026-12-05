@@ -25,6 +25,7 @@ type DeviceState interface {
 
 // DeviceInfoStore abstracts DP device-info persistence and cleanup.
 type DeviceInfoStore interface {
+	LoadDeviceInfoFromDP(resourceName, deviceID string) (*nettypes.DeviceInfo, error)
 	// CleanDeviceInfoForDP removes persisted device-info for a specific DP resource/device tuple.
 	CleanDeviceInfoForDP(resourceName, deviceID string) error
 	// SaveDeviceInfoForDP persists device-info for a specific DP resource/device tuple.

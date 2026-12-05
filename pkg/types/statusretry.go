@@ -56,20 +56,6 @@ type ResourceClaimStatusClient interface {
 // ClaimStatusMutation changes a fetched claim. It reruns on every attempt, so no side effects.
 type ClaimStatusMutation func(claim *resourceapi.ResourceClaim) (changed bool, err error)
 
-// UpdateClaimStatusWithConflictRetry applies a status mutation, retrying conflicts and logging unexpected failures.
-func UpdateClaimStatusWithConflictRetry(ctx context.Context, claims ResourceClaimStatusClient, name string, uid k8stypes.UID, mutate ClaimStatusMutation) error {
-	attempt, err := claimStatusUpdateAttempt(claims, name, uid, mutate)
-	if err == nil {
-		_, err = retryClaimStatusConflicts(ctx, attempt)
-	}
-
-	if err != nil && !apierrors.IsNotFound(err) {
-		klog.FromContext(ctx).Error(err, "Failed to update claim status", "claim", uid, "name", name)
-	}
-
-	return err
-}
-
 // UpdateClaimStatusWithRetry gets the claim, applies mutate and updates the
 // status, retrying a conflict at once and a transient error after a backoff
 // step. It stops on a permanent error, a mutation error or a recreated claim,

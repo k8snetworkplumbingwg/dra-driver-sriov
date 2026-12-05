@@ -135,9 +135,6 @@ var _ = Describe("CDI Handler", func() {
 					Device: drapbv1.Device{
 						DeviceName: deviceName,
 					},
-					ClaimNamespacedName: kubeletplugin.NamespacedObject{
-						UID: types.UID(claimUID),
-					},
 					ContainerEdits: &cdiapi.ContainerEdits{
 						ContainerEdits: &cdispec.ContainerEdits{
 							Env: []string{"TEST_ENV=test_value"},
@@ -152,12 +149,19 @@ var _ = Describe("CDI Handler", func() {
 			}
 		})
 
-		It("should create claim spec file successfully", func() {
-			err := handler.CreateClaimSpecFile(preparedDevices)
+		It("names the spec and its device using the explicit claim UID", func() {
+			err := handler.CreateClaimSpecFile(types.UID(claimUID), preparedDevices)
 			Expect(err).NotTo(HaveOccurred())
 
-			// The spec should be created in the CDI cache
-			// We can't easily verify the contents, but no error indicates success
+			files, err := os.ReadDir(tempDir)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(files).To(HaveLen(1))
+			spec, err := cdiapi.ReadSpec(filepath.Join(tempDir, files[0].Name()), 0)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(spec.Spec.Devices).To(HaveLen(1))
+			Expect(spec.Spec.Devices[0].Name).To(Equal(claimUID + "-" + deviceName))
+			Expect(handler.DeleteSpecFile(claimUID)).To(Succeed())
+			Expect(os.ReadDir(tempDir)).To(BeEmpty())
 		})
 
 		It("should handle multiple devices in claim", func() {
@@ -181,18 +185,14 @@ var _ = Describe("CDI Handler", func() {
 				},
 			})
 
-			err := handler.CreateClaimSpecFile(preparedDevices)
+			err := handler.CreateClaimSpecFile(types.UID(claimUID), preparedDevices)
 			Expect(err).NotTo(HaveOccurred())
 		})
 
-		It("should handle empty prepared devices", func() {
-			emptyDevices := draTypes.PreparedDevices{}
-
-			// This should panic because we try to access preparedDevices[0]
-			// Let's expect the panic instead of error
-			Expect(func() {
-				handler.CreateClaimSpecFile(emptyDevices)
-			}).To(Panic())
+		It("rejects an empty device list or claim UID", func() {
+			Expect(handler.CreateClaimSpecFile(types.UID(claimUID), nil)).To(HaveOccurred())
+			Expect(handler.CreateClaimSpecFile("", preparedDevices)).To(HaveOccurred())
+			Expect(os.ReadDir(tempDir)).To(BeEmpty())
 		})
 	})
 
@@ -372,7 +372,7 @@ var _ = Describe("CDI Handler", func() {
 			}
 
 			// Create claim spec
-			err := handler.CreateClaimSpecFile(preparedDevices)
+			err := handler.CreateClaimSpecFile(types.UID(claimUID), preparedDevices)
 			Expect(err).NotTo(HaveOccurred())
 
 			// Create pod spec
