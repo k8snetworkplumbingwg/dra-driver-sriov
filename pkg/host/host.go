@@ -364,7 +364,8 @@ func (h *Host) GetNumaNode(pciAddress string) (string, error) {
 // The PCIe Root Complex is returned in the format "pci<domain>:<bus>" (e.g., "pci0000:00").
 // This is used to identify devices that share the same PCIe Root Complex for resource alignment.
 func (h *Host) GetPCIeRoot(pciAddress string) (string, error) {
-	attr, err := deviceattribute.GetPCIeRootAttributeByPCIBusID(pciAddress)
+	sysfsRoot := buildSysPath(deviceattribute.SysfsRoot)
+	attr, err := deviceattribute.GetPCIeRootAttributeByPCIBusID(pciAddress, deviceattribute.WithFSFromRoot(sysfsRoot))
 	if err != nil {
 		return "", fmt.Errorf("failed to get PCIe root for %s: %w", pciAddress, err)
 	}
@@ -400,6 +401,15 @@ func (h *Host) BindDeviceDriver(pciAddress string, config *configapi.VfConfig) (
 		if err := h.BindDefaultDriver(pciAddress); err != nil {
 			return "", fmt.Errorf("failed to bind device %s to default driver: %w", pciAddress, err)
 		}
+		driver, err := h.GetDriverByBusAndDevice(pciAddress)
+		if err != nil {
+			return "", fmt.Errorf("verify default driver for device %s: %w", pciAddress, err)
+		}
+
+		if driver == "" || h.IsDpdkDriver(driver) {
+			return "", fmt.Errorf("no kernel driver bound to %s after probing", pciAddress)
+		}
+
 		return currentDriver, nil
 	}
 

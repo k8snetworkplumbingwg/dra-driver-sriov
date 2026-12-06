@@ -88,7 +88,7 @@ func newApp() *cli.App {
 		&cli.StringFlag{
 			Name:        "default-interface-prefix",
 			Usage:       "Default interface prefix to be used for the virtual functions.",
-			Value:       "vfnet",
+			Value:       consts.DefaultInterfacePrefix,
 			Destination: &flagsOptions.DefaultInterfacePrefix,
 			EnvVars:     []string{"DEFAULT_INTERFACE_PREFIX"},
 		},
@@ -274,7 +274,7 @@ func RunPlugin(ctx context.Context, config *types.Config) error {
 
 	// register to NRI unless MULTUS mode is set
 	var nriPlugin *nri.Plugin
-	if consts.ConfigurationMode(config.Flags.ConfigurationMode) != consts.ConfigurationModeMultus {
+	if consts.IsStandaloneMode(config.Flags.ConfigurationMode) {
 		nriPlugin, err = nri.NewNRIPlugin(config, podManager, cniRuntime, dvr)
 		if err != nil {
 			return fmt.Errorf("failed to create NRI plugin: %w", err)

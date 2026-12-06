@@ -1,14 +1,11 @@
 package v1alpha1
 
-import "fmt"
+import "errors"
 
-// Validate ensures that GpuConfig has a valid set of values.
+// Validate checks a partial VfConfig before merging it with other configs.
 func (c *VfConfig) Validate() error {
-	if c.Driver == "" {
-		return fmt.Errorf("no driver set")
-	}
-	if c.NetAttachDefName == "" {
-		return fmt.Errorf("no net attach def name set")
+	if c.NetAttachDefName == "" && c.NetAttachDefNamespace != "" {
+		return errors.New("network namespace requires a NAD name")
 	}
 
 	return nil

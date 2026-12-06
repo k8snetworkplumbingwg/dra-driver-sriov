@@ -165,7 +165,7 @@ func (s *Manager) getDeviceInfoStore() DeviceInfoStore {
 
 // syncDeviceInfoFilesForPreparedDevicesIfNeeded writes device-info files only when MULTUS mode is enabled.
 func (s *Manager) syncDeviceInfoFilesForPreparedDevicesIfNeeded(ctx context.Context, preparedDevices drasriovtypes.PreparedDevices) error {
-	if !s.isMultusMode() {
+	if !consts.IsMultusMode(s.configurationMode) {
 		klog.FromContext(ctx).V(4).Info("Skipping device-info file write because configuration mode is not MULTUS",
 			"configurationMode", s.configurationMode)
 		return nil
@@ -175,7 +175,7 @@ func (s *Manager) syncDeviceInfoFilesForPreparedDevicesIfNeeded(ctx context.Cont
 
 // cleanDeviceInfoFilesForPreparedDevicesIfNeeded removes device-info files only when MULTUS mode is enabled.
 func (s *Manager) cleanDeviceInfoFilesForPreparedDevicesIfNeeded(ctx context.Context, preparedDevices drasriovtypes.PreparedDevices) error {
-	if !s.isMultusMode() {
+	if !consts.IsMultusMode(s.configurationMode) {
 		klog.FromContext(ctx).V(4).Info("Skipping device-info file cleanup because configuration mode is not MULTUS",
 			"configurationMode", s.configurationMode)
 		return nil

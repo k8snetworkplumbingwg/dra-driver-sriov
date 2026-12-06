@@ -51,74 +51,18 @@ var _ = Describe("VfConfig", func() {
 	})
 
 	Describe("Validate", func() {
-		Context("Success Cases", func() {
-			It("should validate config with all required fields", func() {
-				config := &VfConfig{
-					Driver:           "vfio-pci",
-					NetAttachDefName: "test-network",
-				}
-				err := config.Validate()
-				Expect(err).NotTo(HaveOccurred())
-			})
+		DescribeTable("accepts valid partial configs", func(config *VfConfig) {
+			Expect(config.Validate()).To(Succeed())
+		},
+			Entry("with defaults", DefaultVfConfig()),
+			Entry("with a driver only", &VfConfig{Driver: "vfio-pci"}),
+			Entry("with a NAD name only", &VfConfig{NetAttachDefName: "test-network"}),
+			Entry("with a cross-namespace NAD", &VfConfig{NetAttachDefName: "test-network", NetAttachDefNamespace: "fabric"}),
+		)
 
-			It("should validate config with additional optional fields", func() {
-				config := &VfConfig{
-					Driver:                "netdevice",
-					NetAttachDefName:      "test-network",
-					IfName:                "eth0",
-					AddVhostMount:         true,
-					NetAttachDefNamespace: "default",
-				}
-				err := config.Validate()
-				Expect(err).NotTo(HaveOccurred())
-			})
-
-			It("should validate config with minimal required fields", func() {
-				config := &VfConfig{
-					Driver:           "vfio-pci",
-					NetAttachDefName: "net",
-				}
-				err := config.Validate()
-				Expect(err).NotTo(HaveOccurred())
-			})
-		})
-
-		Context("Error Cases", func() {
-			It("should return error when Driver is empty", func() {
-				config := &VfConfig{
-					Driver:           "",
-					NetAttachDefName: "test-network",
-				}
-				err := config.Validate()
-				Expect(err).To(HaveOccurred())
-				Expect(err.Error()).To(Equal("no driver set"))
-			})
-
-			It("should return error when NetAttachDefName is empty", func() {
-				config := &VfConfig{
-					Driver:           "vfio-pci",
-					NetAttachDefName: "",
-				}
-				err := config.Validate()
-				Expect(err).To(HaveOccurred())
-				Expect(err.Error()).To(Equal("no net attach def name set"))
-			})
-
-			It("should return error when both Driver and NetAttachDefName are empty", func() {
-				config := &VfConfig{
-					Driver:           "",
-					NetAttachDefName: "",
-				}
-				err := config.Validate()
-				Expect(err).To(HaveOccurred())
-				Expect(err.Error()).To(Equal("no driver set"))
-			})
-
-			It("should return error for default config without modifications", func() {
-				config := DefaultVfConfig()
-				err := config.Validate()
-				Expect(err).To(HaveOccurred())
-			})
+		It("rejects a namespace without a NAD name", func() {
+			config := &VfConfig{NetAttachDefNamespace: "fabric"}
+			Expect(config.Validate()).To(MatchError("network namespace requires a NAD name"))
 		})
 	})
 
@@ -331,7 +275,7 @@ var _ = Describe("VfConfig", func() {
 				Expect(base.NetAttachDefName).To(Equal("net2"))
 			})
 
-			It("should not affect AddVhostMount field", func() {
+			It("preserves an enabled AddVhostMount", func() {
 				base := &VfConfig{
 					Driver:           "vfio-pci",
 					NetAttachDefName: "net1",
@@ -345,12 +289,17 @@ var _ = Describe("VfConfig", func() {
 
 				base.Override(other)
 
-				// AddVhostMount should remain unchanged as it's not in Override logic
 				Expect(base.AddVhostMount).To(BeTrue())
 				Expect(base.Driver).To(Equal("netdevice"))
 			})
 
-			It("should not affect NetAttachDefNamespace field", func() {
+			It("applies AddVhostMount to the default config", func() {
+				base := DefaultVfConfig()
+				base.Override(&VfConfig{AddVhostMount: true})
+				Expect(base.AddVhostMount).To(BeTrue())
+			})
+
+			It("should replace the NAD name and namespace together", func() {
 				base := &VfConfig{
 					Driver:                "vfio-pci",
 					NetAttachDefName:      "net1",
@@ -364,9 +313,10 @@ var _ = Describe("VfConfig", func() {
 
 				base.Override(other)
 
-				// NetAttachDefNamespace should remain unchanged
-				Expect(base.NetAttachDefNamespace).To(Equal("default"))
+				Expect(base.NetAttachDefNamespace).To(Equal("other-namespace"))
 				Expect(base.Driver).To(Equal("netdevice"))
+				base.Override(&VfConfig{NetAttachDefName: "pod-local"})
+				Expect(base.NetAttachDefNamespace).To(BeEmpty())
 			})
 		})
 	})

@@ -356,8 +356,6 @@ var _ = Describe("Host", func() {
 
 		Context("GetPCIeRoot", func() {
 			It("should return error for invalid PCI address format", func() {
-				// Test with invalid format - this is validated by the upstream implementation
-				// before it tries to access sysfs, so it works in tests
 				_, err := h.GetPCIeRoot("invalid-address")
 				Expect(err).To(HaveOccurred())
 				Expect(err.Error()).To(ContainSubstring("invalid PCI Bus ID format"))
@@ -370,39 +368,25 @@ var _ = Describe("Host", func() {
 			})
 
 			It("should return error when device doesn't exist in sysfs", func() {
-				// This will fail because the device doesn't exist in the real sysfs
-				// The upstream implementation reads from /sys directly and cannot use our fake filesystem
-				_, err := h.GetPCIeRoot("ffff:ff:ff.f")
-				Expect(err).To(HaveOccurred())
+				fs.Dirs = []string{"sys/bus/pci/devices"}
+				tearDown = fs.Use()
+
+				_, err := h.GetPCIeRoot("0000:01:00.0")
+				Expect(err).To(MatchError(os.ErrNotExist))
 			})
 
 			It("should return PCIe root for valid device", func() {
-				// Set up a realistic PCI device structure with proper hierarchy
 				fs.Dirs = []string{
-					"sys/bus/pci/devices/0000:00:00.0", // PCIe root complex
-					"sys/bus/pci/devices/0000:01:00.0", // Device on bus 01
-					"sys/devices/pci0000:00/0000:00:00.0",
+					"sys/bus/pci/devices",
 					"sys/devices/pci0000:00/0000:00:00.0/0000:01:00.0",
 				}
-				fs.Files = map[string][]byte{
-					"sys/bus/pci/devices/0000:01:00.0/vendor":                 []byte("0x8086"),
-					"sys/bus/pci/devices/0000:01:00.0/device":                 []byte("0x1572"),
-					"sys/bus/pci/devices/0000:01:00.0/class":                  []byte("0x020000"),
-					"sys/devices/pci0000:00/0000:00:00.0/vendor":              []byte("0x8086"),
-					"sys/devices/pci0000:00/0000:00:00.0/device":              []byte("0x1234"),
-					"sys/devices/pci0000:00/0000:00:00.0/0000:01:00.0/vendor": []byte("0x8086"),
-					"sys/devices/pci0000:00/0000:00:00.0/0000:01:00.0/device": []byte("0x1572"),
+				fs.Symlinks = map[string]string{
+					"sys/bus/pci/devices/0000:01:00.0": "../../../devices/pci0000:00/0000:00:00.0/0000:01:00.0",
 				}
 				tearDown = fs.Use()
 
-				// Try to get PCIe root - this should work if the upstream package respects SYSFS_PATH
-				// or has been updated to support alternative root directories
 				pcieRoot, err := h.GetPCIeRoot("0000:01:00.0")
-				if err != nil {
-					// If the upstream package doesn't support fake filesystem yet,
-					// skip this test rather than failing
-					Skip("Upstream package doesn't support alternative sysfs root yet: " + err.Error())
-				}
+				Expect(err).NotTo(HaveOccurred())
 				Expect(pcieRoot).To(Equal("pci0000:00"))
 			})
 		})
@@ -447,7 +431,7 @@ var _ = Describe("Host", func() {
 				Expect(originalDriver).To(BeEmpty())
 			})
 
-			It("should bind to default driver when config.Driver is 'default'", func() {
+			It("rejects a successful probe that leaves the VF unbound", func() {
 				fs.Dirs = []string{
 					"sys/bus/pci/devices/0000:01:00.0",
 					"sys/bus/pci",
@@ -459,7 +443,18 @@ var _ = Describe("Host", func() {
 				config := &configapi.VfConfig{Driver: "default"}
 
 				_, err := h.BindDeviceDriver("0000:01:00.0", config)
+				Expect(err).To(MatchError(ContainSubstring("no kernel driver bound")))
+			})
+
+			It("accepts a VF already bound to its kernel driver", func() {
+				fs.Dirs = []string{"sys/bus/pci/devices/0000:01:00.0"}
+				fs.Symlinks = map[string]string{
+					"sys/bus/pci/devices/0000:01:00.0/driver": "../../drivers/iavf",
+				}
+				tearDown = fs.Use()
+				original, err := h.BindDeviceDriver("0000:01:00.0", &configapi.VfConfig{Driver: "default"})
 				Expect(err).NotTo(HaveOccurred())
+				Expect(original).To(Equal("iavf"))
 			})
 		})
 

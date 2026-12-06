@@ -63,14 +63,21 @@ func DefaultVfConfig() *VfConfig {
 
 // Override overrides a VfConfig config with another VfConfig config.
 func (c *VfConfig) Override(other *VfConfig) {
+	if other.AddVhostMount {
+		c.AddVhostMount = true
+	}
+
 	if other.Driver != "" {
 		c.Driver = other.Driver
 	}
+
 	if other.IfName != "" {
 		c.IfName = other.IfName
 	}
+
 	if other.NetAttachDefName != "" {
 		c.NetAttachDefName = other.NetAttachDefName
+		c.NetAttachDefNamespace = other.NetAttachDefNamespace
 	}
 }
 

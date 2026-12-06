@@ -23,6 +23,8 @@ import (
 
 	resourceapi "k8s.io/api/resource/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
+
+	"github.com/k8snetworkplumbingwg/dra-driver-sriov/pkg/consts"
 )
 
 // ErrDeviceNotAllocated means the claim's allocation does not list the device exactly once.
@@ -78,6 +80,26 @@ func UpsertDeviceStatuses(statuses []resourceapi.AllocatedDeviceStatus) ClaimSta
 			changed = true
 		}
 		return changed, nil
+	}
+}
+
+// RemovePreparedDeviceStatuses removes only entries for the released devices.
+func RemovePreparedDeviceStatuses(devices PreparedDevices) ClaimStatusMutation {
+	keys := make(map[deviceStatusKey]bool, len(devices))
+	for _, device := range devices {
+		if device != nil {
+			keys[keyOf(resourceapi.AllocatedDeviceStatus{
+				Driver: consts.DriverName, Pool: device.Device.GetPoolName(), Device: device.Device.GetDeviceName(), ShareID: device.ShareID,
+			})] = true
+		}
+	}
+
+	return func(claim *resourceapi.ResourceClaim) (bool, error) {
+		before := len(claim.Status.Devices)
+		claim.Status.Devices = slices.DeleteFunc(claim.Status.Devices, func(status resourceapi.AllocatedDeviceStatus) bool {
+			return keys[keyOf(status)]
+		})
+		return len(claim.Status.Devices) != before, nil
 	}
 }
 

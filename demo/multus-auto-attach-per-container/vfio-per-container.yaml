@@ -1,0 +1,128 @@
+# One claim per container: both containers reference their own ResourceClaim
+# from the same template, and each receives only its own claim's devices.
+# The VFIO VFs attach through the vfio-net NAD the same way the
+# sriov-network-operator serves vfio-pci devices: sriov-cni runs in DPDK mode,
+# so no interface appears in the Pod netns, but the Multus annotation and the
+# network status still report both attachments.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: dra-multus-vfio-pair
+---
+apiVersion: sriovnetwork.k8snetworkplumbingwg.io/v1alpha1
+kind: DeviceAttributes
+metadata:
+  name: auto-attach-vfio-pair-attrs
+  namespace: dra-driver-sriov
+  labels:
+    auto-attach-poc: vfio-pair
+spec:
+  attributes:
+    k8s.cni.cncf.io/resourceName: {string: example.com/vfio-pair}
+---
+apiVersion: sriovnetwork.k8snetworkplumbingwg.io/v1alpha1
+kind: SriovResourcePolicy
+metadata:
+  name: 00-auto-attach-vfio-pair
+  namespace: dra-driver-sriov
+spec:
+  configs:
+  - deviceAttributesSelector:
+      matchLabels: {auto-attach-poc: vfio-pair}
+    resourceFilters:
+    - pfNames: [eth1]
+      linkType: eth
+---
+apiVersion: k8s.cni.cncf.io/v1
+kind: NetworkAttachmentDefinition
+metadata:
+  name: vfio-net
+  namespace: dra-multus-vfio-pair
+  annotations:
+    k8s.v1.cni.cncf.io/resourceName: example.com/vfio-pair
+spec:
+  config: |-
+    {
+      "cniVersion": "1.0.0",
+      "name": "vfio-net",
+      "type": "sriov",
+      "ipam": {"type": "host-local", "subnet": "10.40.0.0/24"}
+    }
+---
+apiVersion: resource.k8s.io/v1
+kind: DeviceClass
+metadata:
+  name: auto-attach-vfio-pair
+spec:
+  selectors:
+  - cel:
+      expression: >-
+        device.driver == "sriovnetwork.k8snetworkplumbingwg.io" &&
+        has(device.attributes["k8s.cni.cncf.io"].resourceName) &&
+        device.attributes["k8s.cni.cncf.io"].resourceName == "example.com/vfio-pair"
+  config:
+  - opaque:
+      driver: sriovnetwork.k8snetworkplumbingwg.io
+      parameters:
+        apiVersion: sriovnetwork.k8snetworkplumbingwg.io/v1alpha1
+        kind: VfConfig
+        driver: vfio-pci
+        netAttachDefNamespace: dra-multus-vfio-pair
+        netAttachDefName: vfio-net
+---
+apiVersion: resource.k8s.io/v1
+kind: ResourceClaimTemplate
+metadata:
+  name: per-container-vf
+  namespace: dra-multus-vfio-pair
+spec:
+  spec:
+    devices:
+      requests:
+      - name: vf
+        exactly:
+          deviceClassName: auto-attach-vfio-pair
+          count: 1
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vfio-workload
+  namespace: dra-multus-vfio-pair
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: vfio-workload
+  template:
+    metadata:
+      labels:
+        app: vfio-workload
+    spec:
+      terminationGracePeriodSeconds: 2
+      containers:
+      - name: worker-a
+        image: quay.io/schseba/toolbox:latest
+        command: ["/bin/bash", "-c", "sleep infinity"]
+        securityContext:
+          runAsUser: 0
+          capabilities:
+            add: [NET_ADMIN, NET_RAW]
+        resources:
+          claims:
+          - name: vf-a
+      - name: worker-b
+        image: quay.io/schseba/toolbox:latest
+        command: ["/bin/bash", "-c", "sleep infinity"]
+        securityContext:
+          runAsUser: 0
+          capabilities:
+            add: [NET_ADMIN, NET_RAW]
+        resources:
+          claims:
+          - name: vf-b
+      resourceClaims:
+      - name: vf-a
+        resourceClaimTemplateName: per-container-vf
+      - name: vf-b
+        resourceClaimTemplateName: per-container-vf
