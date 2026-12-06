@@ -28,7 +28,7 @@ Deploy a kcli-based virtual Kubernetes cluster with SR-IOV VFs and the DRA drive
 
 Environment:
   NUM_OF_WORKERS     Worker count (default: 2; use 0 or --single-node for single-node).
-  DRA_DRIVER_MODE        STANDALONE (default) or MULTUS.
+  DRA_DRIVER_MODE        STANDALONE (default) or MULTUS with automatic attachment.
   GPU_PUBLISH_PCIE_ROOT  Helm gpuPublishPCIeRoot / plugin GPU_PUBLISH_PCIE_ROOT (true/false; default true).
   PCIE_ROOTS             Comma-separated PCIe roots for fake GPUs (default: discover from SR-IOV ResourceSlices).
   CLUSTER_NAME           Cluster name (default: dra).
@@ -253,7 +253,8 @@ After=network.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/bash -c "ethtool --offload  eth1  rx off  tx off && ethtool -K eth1 gso off"
+ExecStartPre=/usr/bin/bash -c "for i in {1..30}; do ip link show eth1 >/dev/null 2>&1 && exit 0; sleep 1; done; exit 1"
+ExecStart=/usr/bin/bash -c "ethtool --offload eth1 rx off tx off && ethtool -K eth1 gso off"
 StandardOutput=journal+console
 StandardError=journal+console
 
@@ -544,12 +545,18 @@ build_and_push_driver_image() {
 }
 
 deploy_dra_driver() {
+  local multus_auto_attach=false
+  if [[ "$DRA_DRIVER_MODE" == MULTUS ]]; then
+    multus_auto_attach=true
+  fi
+
   set +e
   make helm
   set -e
   "${root}/bin/helm" upgrade -i dra-driver-sriov deployments/helm/dra-driver-sriov/ \
     --namespace dra-driver-sriov --create-namespace \
     --set "kubeletPlugin.configurationMode=${DRA_DRIVER_MODE}" \
+    --set "kubeletPlugin.multusAutoAttach=${multus_auto_attach}" \
     --set "image.repository=${SRIOV_DRIVER_IMAGE}"
 }
 
@@ -635,6 +642,51 @@ verify_vfs_and_restart_driver() {
     -l app.kubernetes.io/name=dra-driver-sriov-chart --timeout=120s
 }
 
+# install_whereabouts deploys Whereabouts with Kubernetes IPPool storage for the
+# dynamic-rail IPAM e2e case. See test/e2e/README.md.
+install_whereabouts() {
+  echo "## Installing Whereabouts with Kubernetes IPPool storage"
+  local timeout=300
+  local whereabouts_version=v0.9.4
+  local whereabouts_base="https://raw.githubusercontent.com/k8snetworkplumbingwg/whereabouts/${whereabouts_version}/doc/crds"
+  curl -Ls "${whereabouts_base}/whereabouts.cni.cncf.io_ippools.yaml" | kubectl apply -f -
+  curl -Ls "${whereabouts_base}/whereabouts.cni.cncf.io_overlappingrangeipreservations.yaml" | kubectl apply -f -
+  # The published manifest floats on :latest; pin the image to the manifest version.
+  curl -Ls "${whereabouts_base}/daemonset-install.yaml" \
+    | sed "s|ghcr.io/k8snetworkplumbingwg/whereabouts:latest|ghcr.io/k8snetworkplumbingwg/whereabouts:${whereabouts_version}|" \
+    | kubectl apply -f -
+  kubectl -n kube-system rollout status daemonset/whereabouts --timeout=${timeout}s
+}
+
+# install_bond_cni deploys the Bond CNI DaemonSet for the bond e2e cases.
+install_bond_cni() {
+  echo "## Installing Bond CNI"
+  kubectl -n kube-system apply -f https://raw.githubusercontent.com/k8snetworkplumbingwg/bond-cni/709b4a474cc543eba3652da2d0206c35620bd82a/manifests/bond-cni.yaml
+  kubectl -n kube-system rollout status daemonset/bond-cni --timeout=300s
+}
+
+# install_sbr_cni copies the SBR CNI binary to /opt/cni/bin on the SR-IOV hosts;
+# the Whereabouts rail e2e chains it after the sriov plugin.
+install_sbr_cni() {
+  echo "## Installing the SBR CNI binary on the SR-IOV hosts"
+  local -a sriov_hosts
+  if $SINGLE_NODE; then
+    sriov_hosts=("${cluster_name}-ctlplane-0")
+  else
+    for ((num=0; num<NUM_OF_WORKERS; num++)); do
+      sriov_hosts+=("${cluster_name}-worker-${num}")
+    done
+  fi
+  local plugins_version=v1.10.0
+  for host in "${sriov_hosts[@]}"; do
+    kcli ssh "$host" << EOF
+sudo su
+curl -Ls https://github.com/containernetworking/plugins/releases/download/${plugins_version}/cni-plugins-linux-amd64-${plugins_version}.tgz | tar -xz -C /opt/cni/bin ./sbr
+ls -la /opt/cni/bin/sbr
+EOF
+  done
+}
+
 echo "## Checking requirements"
 check_requirements
 
@@ -707,6 +759,14 @@ verify_vfs_and_restart_driver
 echo "## Installing fake GPU driver (gpu.example.com)"
 export GPU_PUBLISH_PCIE_ROOT="${GPU_PUBLISH_PCIE_ROOT:-true}"
 "${root}/hack/install-dra-example-gpu-driver.sh"
+
+if [[ "${DRA_DRIVER_MODE}" == "MULTUS" ]]; then
+  install_whereabouts
+  install_bond_cni
+  install_sbr_cni
+else
+  echo "## Skipping Multus test CNIs (driver not in MULTUS mode)"
+fi
 
 echo "## Cluster deployed successfully"
 

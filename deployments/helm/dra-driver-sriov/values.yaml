@@ -59,6 +59,7 @@ kubeletPlugin:
   nriPluginIndex: 42
   defaultInterfacePrefix: vfnet
   configurationMode: STANDALONE
+  multusAutoAttach: false
   enableDeviceMetadata: false
   # Time limit for the ResourceClaim status updates of one prepare request (Go duration).
   prepareStatusTimeout: 10s

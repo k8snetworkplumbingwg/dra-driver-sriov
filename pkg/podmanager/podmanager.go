@@ -2,6 +2,7 @@ package podmanager
 
 import (
 	"fmt"
+	"maps"
 	"sync"
 
 	resourceapi "k8s.io/api/resource/v1"
@@ -20,6 +21,7 @@ import (
 type PodManager struct {
 	mu                     sync.RWMutex
 	preparedClaimsByPodUID drasriovtypes.PreparedClaimsByPodUID
+	claimsPendingCleanup   map[types.UID]bool
 	checkpointManager      checkpointmanager.CheckpointManager
 }
 
@@ -57,6 +59,7 @@ func newPodManager(checkpointManager checkpointmanager.CheckpointManager) (*PodM
 				return nil, fmt.Errorf("unable to load checkpoint: %v", err)
 			}
 			podmManager.preparedClaimsByPodUID = checkpoint.V1.PreparedClaimsByPodUID
+			podmManager.claimsPendingCleanup = checkpoint.V1.ClaimsPendingCleanup
 			klog.Infof("Loaded checkpoint with %d pods", len(podmManager.preparedClaimsByPodUID))
 			return podmManager, nil
 		}
@@ -78,6 +81,9 @@ func newPodManager(checkpointManager checkpointmanager.CheckpointManager) (*PodM
 func (s *PodManager) Set(podUID types.UID, claimID types.UID, preparedDevices drasriovtypes.PreparedDevices) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.claimsPendingCleanup[claimID] {
+		return fmt.Errorf("claim %s is pending cleanup", claimID)
+	}
 	claims, hadPod := s.preparedClaimsByPodUID[podUID]
 	if !hadPod {
 		claims = make(drasriovtypes.PreparedDevicesByClaimID)
@@ -105,6 +111,9 @@ func (s *PodManager) Set(podUID types.UID, claimID types.UID, preparedDevices dr
 func (s *PodManager) Get(podUID types.UID, claimID types.UID) (drasriovtypes.PreparedDevices, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	if s.claimsPendingCleanup[claimID] {
+		return nil, false
+	}
 	if podConfigs, ok := s.preparedClaimsByPodUID[podUID]; ok {
 		configs, found := podConfigs[claimID]
 		return configs, found
@@ -122,7 +131,10 @@ func (s *PodManager) GetDevicesByPodUID(podUID types.UID) (drasriovtypes.Prepare
 		return drasriovtypes.PreparedDevices{}, false
 	}
 	preparedDevices := drasriovtypes.PreparedDevices{}
-	for _, devices := range claims {
+	for claimID, devices := range claims {
+		if s.claimsPendingCleanup[claimID] {
+			return nil, false
+		}
 		preparedDevices = append(preparedDevices, devices...)
 	}
 	return preparedDevices, true
@@ -133,14 +145,50 @@ func (s *PodManager) DeletePod(podUID types.UID) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	claims, found := s.preparedClaimsByPodUID[podUID]
+	previousPending := maps.Clone(s.claimsPendingCleanup)
+	for claimID := range claims {
+		delete(s.claimsPendingCleanup, claimID)
+	}
 	delete(s.preparedClaimsByPodUID, podUID)
 	if err := s.syncToCheckpoint(); err != nil {
+		s.claimsPendingCleanup = previousPending
 		if found {
 			s.preparedClaimsByPodUID[podUID] = claims
 		}
 		return err
 	}
 	return nil
+}
+
+// ClaimCleanupPending reports whether cleanup has started and must be retried.
+func (s *PodManager) ClaimCleanupPending(claimID types.UID) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.claimsPendingCleanup[claimID]
+}
+
+// BeginClaimCleanup checkpoints the intent before teardown touches the VF or its artifacts.
+func (s *PodManager) BeginClaimCleanup(claimID types.UID) (drasriovtypes.PreparedDevices, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, claims := range s.preparedClaimsByPodUID {
+		devices, found := claims[claimID]
+		if !found {
+			continue
+		}
+		if !s.claimsPendingCleanup[claimID] {
+			if s.claimsPendingCleanup == nil {
+				s.claimsPendingCleanup = make(map[types.UID]bool)
+			}
+			s.claimsPendingCleanup[claimID] = true
+			if err := s.syncToCheckpoint(); err != nil {
+				delete(s.claimsPendingCleanup, claimID)
+				return nil, false, err
+			}
+		}
+		return devices, true, nil
+	}
+	return nil, false, nil
 }
 
 // GetByClaim retrieves the configuration for a specific claim.
@@ -190,10 +238,15 @@ func (s *PodManager) DeleteClaim(claim kubeletplugin.NamespacedObject) error {
 			continue
 		}
 		delete(claims, claim.UID)
+		pending := s.claimsPendingCleanup[claim.UID]
+		delete(s.claimsPendingCleanup, claim.UID)
 		if len(claims) == 0 {
 			delete(s.preparedClaimsByPodUID, podUID)
 		}
 		if err := s.syncToCheckpoint(); err != nil {
+			if pending {
+				s.claimsPendingCleanup[claim.UID] = true
+			}
 			claims[claim.UID] = devices
 			s.preparedClaimsByPodUID[podUID] = claims
 			return err
@@ -206,6 +259,7 @@ func (s *PodManager) DeleteClaim(claim kubeletplugin.NamespacedObject) error {
 func (s *PodManager) syncToCheckpoint() error {
 	checkpoint := drasriovtypes.NewCheckpoint()
 	checkpoint.V1.PreparedClaimsByPodUID = s.preparedClaimsByPodUID
+	checkpoint.V1.ClaimsPendingCleanup = s.claimsPendingCleanup
 	if err := s.checkpointManager.CreateCheckpoint(consts.DriverPluginCheckpointFile, checkpoint); err != nil {
 		return fmt.Errorf("unable to sync to checkpoint: %v", err)
 	}

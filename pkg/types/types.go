@@ -49,6 +49,9 @@ func AddDeviceIDToNetConf(originalConfig, deviceID string) (string, error) {
 	if err := json.Unmarshal([]byte(originalConfig), &rawConfig); err != nil {
 		return "", fmt.Errorf("failed to unmarshal existing config: %w", err)
 	}
+	if rawConfig == nil {
+		return "", fmt.Errorf("network configuration must be a JSON object")
+	}
 
 	// Set the deviceID (PCI address)
 	rawConfig["deviceID"] = deviceID
@@ -65,6 +68,14 @@ func AddDeviceIDToNetConf(originalConfig, deviceID string) (string, error) {
 type OpaqueDeviceConfig struct {
 	Requests []string
 	Config   runtime.Object
+}
+
+// MultusNetwork is the administrator-selected NAD, checkpointed across kubelet
+// prepare retries. Like Multus on CNI DEL, a retry resolves the NAD by this
+// identity instead of tracking the object's UID.
+type MultusNetwork struct {
+	Name      string
+	Namespace string
 }
 
 type PreparedDevice struct {
@@ -84,7 +95,8 @@ type PreparedDevice struct {
 	NetAttachDefConfig string
 	OriginalDriver     string // Store original driver for restoration during unprepare
 	// ShareID is nil for an unshared device; omitempty keeps old checkpoints verifiable.
-	ShareID *string `json:",omitempty"`
+	ShareID       *string        `json:",omitempty"`
+	MultusNetwork *MultusNetwork `json:",omitempty"`
 }
 
 // AllocatedDeviceStatus returns the device's entry for ResourceClaim.status.devices.
@@ -140,6 +152,7 @@ type Checkpoint struct {
 
 type CheckpointV1 struct {
 	PreparedClaimsByPodUID PreparedClaimsByPodUID `json:"preparedClaimsByPodUID,omitempty"`
+	ClaimsPendingCleanup   map[k8stypes.UID]bool  `json:"claimsPendingCleanup,omitempty"`
 }
 
 func NewCheckpoint() *Checkpoint {

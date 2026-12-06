@@ -2,16 +2,20 @@ package devicestate
 
 import (
 	"fmt"
+	"slices"
 
 	resourceapi "k8s.io/api/resource/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/dynamic-resource-allocation/resourceclaim"
 	"k8s.io/klog/v2"
 
 	configapi "github.com/k8snetworkplumbingwg/dra-driver-sriov/pkg/api/virtualfunction/v1alpha1"
 	"github.com/k8snetworkplumbingwg/dra-driver-sriov/pkg/consts"
+	drasriovtypes "github.com/k8snetworkplumbingwg/dra-driver-sriov/pkg/types"
 )
 
-// GetOpaqueDeviceConfigs returns an ordered list of the configs contained in possibleConfigs for this driver.
+// getMapOfOpaqueDeviceConfigForDevice merges this driver's configs for each request.
 //
 // Configs can either come from the resource claim itself or from the device
 // class associated with the request. Configs coming directly from the resource
@@ -19,12 +23,12 @@ import (
 // configs found later in the list of configs attached to its source take
 // precedence over configs found earlier in the list for that source.
 //
-// All of the configs relevant to the driver from the list of possibleConfigs
-// will be returned in order of precedence (from lowest to highest). If no
-// configs are found, nil is returned.
+// An eligible Multus request cannot redirect the network selected by its class.
 func getMapOfOpaqueDeviceConfigForDevice(
 	decoder runtime.Decoder,
 	possibleConfigs []resourceapi.DeviceAllocationConfiguration,
+	eligibleRequests sets.Set[string], results []resourceapi.DeviceRequestAllocationResult,
+	claimNamespace string,
 ) (map[string]*configapi.VfConfig, error) {
 	// Collect all configs in order of reverse precedence.
 	var classConfigs []resourceapi.DeviceAllocationConfiguration
@@ -46,6 +50,7 @@ func getMapOfOpaqueDeviceConfigForDevice(
 
 	// Decode all configs that are relevant for the driver.
 	resultConfigs := make(map[string]*configapi.VfConfig)
+	classNetworks := make(map[string]drasriovtypes.MultusNetwork)
 
 	for _, config := range candidateConfigs {
 		// If this is nil, the driver doesn't support some future API extension
@@ -70,17 +75,46 @@ func getMapOfOpaqueDeviceConfigForDevice(
 		if !ok {
 			return nil, fmt.Errorf("decoded config is not a VfConfig")
 		}
-		requests := config.Requests
-		if len(requests) == 0 {
-			// Empty Requests means the config applies to all requests in the claim.
-			requests = []string{""}
+		requests := sets.New(config.Requests...)
+		if len(results) > 0 {
+			requests = sets.New[string]()
+			for _, result := range results {
+				if result.Driver == consts.DriverName && (len(config.Requests) == 0 || slices.Contains(config.Requests, result.Request) || slices.Contains(config.Requests, resourceclaim.BaseRequestRef(result.Request))) {
+					requests.Insert(result.Request)
+				}
+			}
+		} else if len(requests) == 0 {
+			requests.Insert("")
 		}
-		for _, request := range requests {
+		for request := range requests {
 			resultConfig, found := resultConfigs[request]
 			if !found {
 				resultConfig = configapi.DefaultVfConfig()
 			}
+			// A claim may repeat the NAD its DeviceClass selected, or name one
+			// when the class names none, but must not redirect it. Compare the
+			// resolved references: an omitted namespace resolves to the claim's.
+			if classRef, ok := classNetworks[request]; ok && config.Source == resourceapi.AllocationConfigSourceClaim {
+				claimRefName, claimRefNamespace := vfConfig.NetAttachDefName, vfConfig.NetAttachDefNamespace
+				if claimRefName != "" && claimRefNamespace == "" {
+					claimRefNamespace = claimNamespace
+				}
+
+				redirect := (claimRefName != "" && (claimRefName != classRef.Name || claimRefNamespace != classRef.Namespace)) ||
+					(claimRefName == "" && claimRefNamespace != "" && claimRefNamespace != classRef.Namespace)
+				if redirect {
+					return nil, fmt.Errorf("claim network conflicts with the DeviceClass network")
+				}
+			}
+
 			resultConfig.Override(vfConfig)
+			if config.Source == resourceapi.AllocationConfigSourceClass && eligibleRequests.Has(request) && resultConfig.NetAttachDefName != "" {
+				namespace := resultConfig.NetAttachDefNamespace
+				if namespace == "" {
+					namespace = claimNamespace
+				}
+				classNetworks[request] = drasriovtypes.MultusNetwork{Name: resultConfig.NetAttachDefName, Namespace: namespace}
+			}
 			resultConfigs[request] = resultConfig
 		}
 	}
