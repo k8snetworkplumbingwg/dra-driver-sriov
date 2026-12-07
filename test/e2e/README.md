@@ -8,9 +8,9 @@ Go + Ginkgo suite that validates DRA SR-IOV advertising and applies YAML under
 | Layer | Owns |
 |-------|------|
 | `make deploy-single-node-virtual-cluster-standalone` | Cluster, STANDALONE driver install, host VF creation, driver restart, and `gpu.example.com` fake GPU driver. Does **not** apply `SriovResourcePolicy` or wait for ResourceSlices. |
-| `make deploy-single-node-virtual-cluster-multus` | Same as above but with `DRA_DRIVER_MODE=MULTUS` (requires Multus CNI on the cluster for Multus demos). |
+| `make deploy-single-node-virtual-cluster-multus` | Single-node cluster with the driver in MULTUS mode and automatic attachment enabled. |
 | `make deploy-multi-node-virtual-cluster-standalone` | 1 control plane + 2 workers (default `NUM_OF_WORKERS`), STANDALONE driver, SR-IOV on workers only. |
-| `make deploy-multi-node-virtual-cluster-multus` | Same as above with `DRA_DRIVER_MODE=MULTUS`. |
+| `make deploy-multi-node-virtual-cluster-multus` | Multi-node cluster with the driver in MULTUS mode and automatic attachment enabled. |
 | `smoke/advertise-devices` | Catch-all `all-devices` policy => ResourceSlices publish devices; cleans up afterward. |
 | `demo_*_test.go` | Each demo fixture applies (and cleans up) its own policies / workloads. |
 
@@ -22,6 +22,8 @@ Go + Ginkgo suite that validates DRA SR-IOV advertising and applies YAML under
    `make deploy-virtual-k8s-cluster`).
 2. `KUBECONFIG` pointing at that cluster (virtual deploy defaults to
    `~/.kcli/clusters/dra/auth/kubeconfig`).
+3. The optional dynamic rail IPAM case requires Whereabouts with Kubernetes IPPool storage and the SBR CNI binary on worker nodes; `hack/deploy-virtual-k8s-cluster.sh` installs both when `DRA_DRIVER_MODE=MULTUS`. With Multus namespace isolation enabled, include `dra-multus-fabric` in the permitted shared namespaces.
+4. The bond cases require [Bond CNI](../../demo/multus-auto-attach-bond/README.md), also installed by the MULTUS-mode deploy.
 
 ## Run
 
