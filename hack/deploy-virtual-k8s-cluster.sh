@@ -555,14 +555,15 @@ deploy_dra_driver() {
 
 wait_for_dra_driver_daemonset() {
   echo "## Waiting for daemonset to be ready..."
+  local daemonset=dra-driver-sriov-kubeletplugin
   local attempts=0
   local max_attempts=60
 
   while [[ $attempts -lt $max_attempts ]]; do
     local desired ready
-    desired=$(kubectl -n dra-driver-sriov get ds/dra-driver-sriov-dra-driver-sriov-chart-kubeletplugin \
+    desired=$(kubectl -n dra-driver-sriov get "ds/$daemonset" \
       -o jsonpath='{.status.desiredNumberScheduled}' 2>/dev/null || echo "0")
-    ready=$(kubectl -n dra-driver-sriov get ds/dra-driver-sriov-dra-driver-sriov-chart-kubeletplugin \
+    ready=$(kubectl -n dra-driver-sriov get "ds/$daemonset" \
       -o jsonpath='{.status.numberReady}' 2>/dev/null || echo "0")
 
     if [[ -n "$desired" && "$desired" != "0" && "$desired" == "$ready" ]]; then
