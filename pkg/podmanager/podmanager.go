@@ -112,6 +112,18 @@ func (s *PodManager) Get(podUID types.UID, claimID types.UID) (drasriovtypes.Pre
 	return drasriovtypes.PreparedDevices{}, false
 }
 
+// ToKubeletPluginDevices returns prepared devices as kubelet plugin devices.
+// It reads them under the lock, since the NRI runner updates their network data.
+func (s *PodManager) ToKubeletPluginDevices(preparedDevices drasriovtypes.PreparedDevices) []kubeletplugin.Device {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var devices []kubeletplugin.Device
+	for _, preparedDevice := range preparedDevices {
+		devices = append(devices, preparedDevice.ToKubeletPluginDevice(nil))
+	}
+	return devices
+}
+
 // GetDevicesByPodUID retrieves the configuration for all claims under a given Pod UID.
 // It returns the Config and true if found, otherwise an empty Config and false.
 func (s *PodManager) GetDevicesByPodUID(podUID types.UID) (drasriovtypes.PreparedDevices, bool) {

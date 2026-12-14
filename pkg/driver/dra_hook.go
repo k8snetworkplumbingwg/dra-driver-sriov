@@ -140,11 +140,7 @@ func (d *Driver) prepareResourceClaim(ctx context.Context, statusBudget *time.Du
 	// check if the pod claim is already prepared and return the prepared devices
 	preparedDevices, isAlreadyPrepared := d.podManager.Get(podUID, claim.UID)
 	if isAlreadyPrepared {
-		var prepared []kubeletplugin.Device
-		for _, preparedDevice := range preparedDevices {
-			prepared = append(prepared, preparedDevice.ToKubeletPluginDevice(nil))
-		}
-		return kubeletplugin.PrepareResult{Devices: prepared}
+		return kubeletplugin.PrepareResult{Devices: d.podManager.ToKubeletPluginDevices(preparedDevices)}
 	}
 
 	// if the pod claim is not prepared, prepare the devices for the claim

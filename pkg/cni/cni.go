@@ -88,7 +88,7 @@ func (rntm *Runtime) AttachNetwork(ctx context.Context, pod *api.PodSandbox, pod
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to NetworkPluginConfFromBytes: %v", err)
 	}
-	klog.FromContext(ctx).V(3).Info("Runtime.AttachNetwork", "deviceConfig", deviceConfig)
+	klog.FromContext(ctx).V(3).Info("Runtime.AttachNetwork", "deviceName", deviceConfig.Device.DeviceName, "ifName", deviceConfig.IfName, "netAttachDefConfig", deviceConfig.NetAttachDefConfig)
 
 	cniResult, err := rntm.CNIConfig.AddNetwork(ctx, pluginConf, rt)
 	if err != nil {
@@ -130,7 +130,7 @@ func (rntm *Runtime) DetachNetwork(
 	podNetworkNamespace string,
 	deviceConfig *types.PreparedDevice,
 ) error {
-	klog.FromContext(ctx).Info("Runtime.DetachNetwork", "deviceConfig", deviceConfig)
+	klog.FromContext(ctx).Info("Runtime.DetachNetwork", "deviceName", deviceConfig.Device.DeviceName, "ifName", deviceConfig.IfName)
 	rt := &libcni.RuntimeConf{
 		ContainerID: pod.Id,
 		NetNS:       podNetworkNamespace,
@@ -152,7 +152,7 @@ func (rntm *Runtime) DetachNetwork(
 	if err != nil {
 		return fmt.Errorf("failed to NetworkPluginConfFromBytes: %v", err)
 	}
-	klog.FromContext(ctx).V(3).Info("Runtime.DetachNetwork", "deviceConfig", deviceConfig)
+	klog.FromContext(ctx).V(3).Info("Runtime.DetachNetwork", "deviceName", deviceConfig.Device.DeviceName, "ifName", deviceConfig.IfName, "netAttachDefConfig", deviceConfig.NetAttachDefConfig)
 	err = rntm.CNIConfig.DelNetwork(ctx, pluginConf, rt)
 	if err != nil {
 		return fmt.Errorf("failed to DelNetwork: %v", err)
