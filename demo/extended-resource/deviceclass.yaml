@@ -1,0 +1,125 @@
+# DeviceAttributes for port 1
+apiVersion: sriovnetwork.k8snetworkplumbingwg.io/v1alpha1
+kind: DeviceAttributes
+metadata:
+  name: port1-attrs
+  namespace: dra-driver-sriov
+  labels:
+    pool: port1-vfs
+spec:
+  attributes:
+    sriovnetwork.k8snetworkplumbingwg.io/resourceName:
+      string: "port1-vfs"
+---
+# DeviceAttributes for port 2
+apiVersion: sriovnetwork.k8snetworkplumbingwg.io/v1alpha1
+kind: DeviceAttributes
+metadata:
+  name: port2-attrs
+  namespace: dra-driver-sriov
+  labels:
+    pool: port2-vfs
+spec:
+  attributes:
+    sriovnetwork.k8snetworkplumbingwg.io/resourceName:
+      string: "port2-vfs"
+---
+# SriovResourcePolicy with two configs — one per physical port
+apiVersion: sriovnetwork.k8snetworkplumbingwg.io/v1alpha1
+kind: SriovResourcePolicy
+metadata:
+  name: dual-port-vfs
+  namespace: dra-driver-sriov
+spec:
+  configs:
+  # Filter by PF netdev name so the demo works across PCI layouts (e.g. kcli VMs).
+  - deviceAttributesSelector:
+      matchLabels:
+        pool: port1-vfs
+    resourceFilters:
+    - vendors: ["8086"]
+      pfNames: ["eth0"]
+  - deviceAttributesSelector:
+      matchLabels:
+        pool: port2-vfs
+    resourceFilters:
+    - vendors: ["8086"]
+      pfNames: ["eth1"]
+---
+# DeviceClass for port 1 — extended resource: example.com/sriov-port1
+apiVersion: resource.k8s.io/v1
+kind: DeviceClass
+metadata:
+  name: sriov-port1
+spec:
+  selectors:
+  - cel:
+      expression: >-
+        device.driver == 'sriovnetwork.k8snetworkplumbingwg.io' &&
+        device.attributes["sriovnetwork.k8snetworkplumbingwg.io"].resourceName == "port1-vfs"
+  config:
+  - opaque:
+      driver: sriovnetwork.k8snetworkplumbingwg.io
+      parameters:
+        apiVersion: sriovnetwork.k8snetworkplumbingwg.io/v1alpha1
+        kind: VfConfig
+        netAttachDefName: sriov-port1-net
+  extendedResourceName: example.com/sriov-port1
+---
+# DeviceClass for port 2 — extended resource: example.com/sriov-port2
+apiVersion: resource.k8s.io/v1
+kind: DeviceClass
+metadata:
+  name: sriov-port2
+spec:
+  selectors:
+  - cel:
+      expression: >-
+        device.driver == 'sriovnetwork.k8snetworkplumbingwg.io' &&
+        device.attributes["sriovnetwork.k8snetworkplumbingwg.io"].resourceName == "port2-vfs"
+  config:
+  - opaque:
+      driver: sriovnetwork.k8snetworkplumbingwg.io
+      parameters:
+        apiVersion: sriovnetwork.k8snetworkplumbingwg.io/v1alpha1
+        kind: VfConfig
+        netAttachDefName: sriov-port2-net
+  extendedResourceName: example.com/sriov-port2
+---
+# NetworkAttachmentDefinition for port 1
+apiVersion: k8s.cni.cncf.io/v1
+kind: NetworkAttachmentDefinition
+metadata:
+  name: sriov-port1-net
+  namespace: default
+spec:
+  config: |-
+    {
+        "cniVersion": "1.0.0",
+        "name": "sriov-port1-net",
+        "type": "sriov",
+        "vlan": 0,
+        "spoofchk": "off",
+        "trust": "on",
+        "vlanQoS": 0,
+        "logLevel": "info"
+    }
+---
+# NetworkAttachmentDefinition for port 2
+apiVersion: k8s.cni.cncf.io/v1
+kind: NetworkAttachmentDefinition
+metadata:
+  name: sriov-port2-net
+  namespace: default
+spec:
+  config: |-
+    {
+        "cniVersion": "1.0.0",
+        "name": "sriov-port2-net",
+        "type": "sriov",
+        "vlan": 0,
+        "spoofchk": "off",
+        "trust": "on",
+        "vlanQoS": 0,
+        "logLevel": "info"
+    }

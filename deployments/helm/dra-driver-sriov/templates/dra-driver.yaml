@@ -1,0 +1,212 @@
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ include "dra-driver-sriov.fullname" . }}-kubeletplugin
+  namespace: {{ include "dra-driver-sriov.namespace" . }}
+  labels:
+    {{- include "dra-driver-sriov.labels" . | nindent 4 }}
+    app.kubernetes.io/component: kubeletplugin
+spec:
+  selector:
+    matchLabels:
+      {{- include "dra-driver-sriov.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: kubeletplugin
+  {{- with .Values.kubeletPlugin.updateStrategy }}
+  updateStrategy:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  template:
+    metadata:
+      {{- with .Values.kubeletPlugin.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      labels:
+        {{- include "dra-driver-sriov.templateLabels" . | nindent 8 }}
+        app.kubernetes.io/component: kubeletplugin
+    spec:
+      terminationGracePeriodSeconds: 30
+      hostNetwork: true
+      hostPID: true
+      {{- if .Values.kubeletPlugin.priorityClassName }}
+      priorityClassName: {{ .Values.kubeletPlugin.priorityClassName }}
+      {{- end }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      serviceAccountName: {{ include "dra-driver-sriov.serviceAccountName" . }}
+      securityContext:
+        {{- toYaml .Values.kubeletPlugin.podSecurityContext | nindent 8 }}
+      {{- if .Values.kubeletPlugin.sriovCniInit.enabled }}
+      initContainers:
+      - args:
+        - --no-sleep
+        - --cni-bin-dir=/host{{ .Values.kubeletPlugin.cniBinHostPath }}
+        image: {{ .Values.kubeletPlugin.sriovCniInit.image | quote }}
+        imagePullPolicy: IfNotPresent
+        name: sriov-cni
+        resources:
+          requests:
+            cpu: 10m
+            memory: 10Mi
+        securityContext:
+          privileged: true
+        terminationMessagePath: /dev/termination-log
+        terminationMessagePolicy: File
+        volumeMounts:
+        - mountPath: /host{{ .Values.kubeletPlugin.cniBinHostPath }}
+          name: cni-bin
+        - mountPath: /host/etc/os-release
+          name: os-release
+          readOnly: true
+      {{- end }}
+      containers:
+      - name: plugin
+        securityContext:
+          {{- toYaml .Values.kubeletPlugin.containers.plugin.securityContext | nindent 10 }}
+        image: {{ include "dra-driver-sriov.fullimage" . }}
+        imagePullPolicy: {{ .Values.image.pullPolicy }}
+        command:
+          - /usr/bin/dra-driver-sriov
+        resources:
+          {{- toYaml .Values.kubeletPlugin.containers.plugin.resources | nindent 10 }}
+        {{/*
+          A literal "0" will allocate a random port. Don't configure the probe
+          with the same literal "0" since that won't match where the service is
+          actually running.
+        */}}
+        {{- if (gt (int .Values.kubeletPlugin.containers.plugin.healthcheckPort) 0) }}
+        livenessProbe:
+          grpc:
+            port: {{ .Values.kubeletPlugin.containers.plugin.healthcheckPort }}
+            service: liveness
+          failureThreshold: 3
+          periodSeconds: 10
+        {{- end }}
+        env:
+        - name: CDI_ROOT
+          value: /var/run/cdi
+        - name: KUBELET_REGISTRAR_DIRECTORY_PATH
+          value: {{ .Values.kubeletPlugin.kubeletRegistrarDirectoryPath | quote }}
+        - name: KUBELET_PLUGINS_DIRECTORY_PATH
+          value: {{ .Values.kubeletPlugin.kubeletPluginsDirectoryPath | quote }}
+        - name: NRI_PLUGIN_NAME
+          value: {{ .Values.kubeletPlugin.nriPluginName | quote }}
+        - name: NRI_PLUGIN_IDX
+          value: {{ .Values.kubeletPlugin.nriPluginIndex | quote }}
+        - name: DEFAULT_INTERFACE_PREFIX
+          value: {{ .Values.kubeletPlugin.defaultInterfacePrefix | quote }}
+        - name: CONFIGURATION_MODE
+          value: {{ .Values.kubeletPlugin.configurationMode | quote }}
+        - name: ENABLE_DEVICE_METADATA
+          value: {{ .Values.kubeletPlugin.enableDeviceMetadata | quote }}
+        - name: PREPARE_STATUS_TIMEOUT
+          value: {{ .Values.kubeletPlugin.prepareStatusTimeout | quote }}
+        - name: NODE_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.nodeName
+        - name: NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
+        {{- if ge (int .Values.kubeletPlugin.containers.plugin.healthcheckPort) 0 }}
+        - name: HEALTHCHECK_PORT
+          value: {{ .Values.kubeletPlugin.containers.plugin.healthcheckPort | quote }}
+        {{- end }}
+        - name: METRICS_BIND_ADDRESS
+          {{- if .Values.kubeletPlugin.metrics.enabled }}
+          value: {{ printf ":%d" (int .Values.kubeletPlugin.metrics.port) | quote }}
+          {{- else }}
+          value: "0"
+          {{- end }}
+        # Logging configuration
+        {{- if .Values.logging.level }}
+        - name: V
+          value: {{ .Values.logging.level | quote }}
+        {{- end }}
+        {{- if .Values.logging.format }}
+        - name: LOG_FORMAT
+          value: {{ .Values.logging.format | quote }}
+        {{- end }}
+        {{- if .Values.logging.alsologtostderr }}
+        - name: ALSOLOGTOSTDERR
+          value: {{ .Values.logging.alsologtostderr | quote }}
+        {{- end }}
+        {{- if .Values.logging.logFile }}
+        - name: LOG_FILE
+          value: {{ .Values.logging.logFile | quote }}
+        {{- end }}
+        volumeMounts:
+        - name: plugins-registry
+          mountPath: {{ .Values.kubeletPlugin.kubeletRegistrarDirectoryPath | quote }}
+        - name: plugins
+          mountPath: {{ .Values.kubeletPlugin.kubeletPluginsDirectoryPath | quote }}
+        - name: cdi
+          mountPath: /var/run/cdi
+        {{- if eq .Values.kubeletPlugin.configurationMode "MULTUS" }}
+        - name: cni-devinfo
+          mountPath: /var/run/k8s.cni.cncf.io/devinfo
+        {{- end }}
+        {{- if ne .Values.kubeletPlugin.configurationMode "MULTUS" }}
+        - name: cri-socket
+          mountPath: /var/run/nri/nri.sock
+        {{- end }}
+        - name: netns
+          mountPath: /var/run/netns
+          mountPropagation: HostToContainer
+        - name: cni-results
+          mountPath: /var/lib/cni/
+        - name: cni-bin
+          mountPath: /opt/cni/bin
+      volumes:
+      - name: cni-results
+        hostPath:
+          path: /var/lib/cni/
+      - name: netns
+        hostPath:
+          path: /var/run/netns
+      {{- if ne .Values.kubeletPlugin.configurationMode "MULTUS" }}
+      - name: cri-socket
+        hostPath:
+          path: /var/run/nri/nri.sock
+          type: Socket
+      {{- end }}
+      - name: plugins-registry
+        hostPath:
+          path: {{ .Values.kubeletPlugin.kubeletRegistrarDirectoryPath | quote }}
+      - name: plugins
+        hostPath:
+          path: {{ .Values.kubeletPlugin.kubeletPluginsDirectoryPath | quote }}
+      - name: cdi
+        hostPath:
+          path: /var/run/cdi
+      {{- if eq .Values.kubeletPlugin.configurationMode "MULTUS" }}
+      - name: cni-devinfo
+        hostPath:
+          path: /var/run/k8s.cni.cncf.io/devinfo
+          type: DirectoryOrCreate
+      {{- end }}
+      - hostPath:
+          path: {{ .Values.kubeletPlugin.cniBinHostPath | quote }}
+        name: cni-bin
+      {{- if .Values.kubeletPlugin.sriovCniInit.enabled }}
+      - hostPath:
+          path: /etc/os-release
+          type: File
+        name: os-release
+      {{- end }}
+      {{- with .Values.kubeletPlugin.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.kubeletPlugin.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.kubeletPlugin.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
