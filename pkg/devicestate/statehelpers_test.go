@@ -1,6 +1,7 @@
 package devicestate
 
 import (
+	"context"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	resourceapi "k8s.io/api/resource/v1"
@@ -17,6 +18,25 @@ var _ = Describe("getMapOfOpaqueDeviceConfigForDevice", func() {
 	BeforeEach(func() {
 		decoder = configapi.Decoder
 	})
+
+	DescribeTable("rejects a NAD namespace without a name before merging", func(source resourceapi.AllocationConfigSource) {
+		config := configapi.DefaultVfConfig()
+		config.NetAttachDefNamespace = "fabric"
+		raw, err := runtime.Encode(configapi.Decoder.(runtime.Encoder), config)
+		Expect(err).NotTo(HaveOccurred())
+
+		_, err = getMapOfOpaqueDeviceConfigForDevice(context.Background(), decoder, []resourceapi.DeviceAllocationConfiguration{{
+			Source:   source,
+			Requests: []string{"nic"},
+			DeviceConfiguration: resourceapi.DeviceConfiguration{Opaque: &resourceapi.OpaqueDeviceConfiguration{
+				Driver: consts.DriverName, Parameters: runtime.RawExtension{Raw: raw},
+			}},
+		}}, nil, []resourceapi.DeviceRequestAllocationResult{{Driver: consts.DriverName, Request: "nic"}}, "tenant")
+		Expect(err).To(MatchError(ContainSubstring("network namespace requires a NAD name")))
+	},
+		Entry("in a DeviceClass", resourceapi.AllocationConfigSourceClass),
+		Entry("in a ResourceClaim", resourceapi.AllocationConfigSourceClaim),
+	)
 
 	Context("Success Cases", func() {
 		It("should process single class config", func() {
@@ -46,7 +66,7 @@ var _ = Describe("getMapOfOpaqueDeviceConfigForDevice", func() {
 				},
 			}
 
-			result, err := getMapOfOpaqueDeviceConfigForDevice(decoder, configs)
+			result, err := getMapOfOpaqueDeviceConfigForDevice(context.Background(), decoder, configs, nil, nil, "tenant")
 			Expect(err).NotTo(HaveOccurred())
 			Expect(result).To(HaveLen(1))
 			Expect(result["request1"]).NotTo(BeNil())
@@ -81,7 +101,7 @@ var _ = Describe("getMapOfOpaqueDeviceConfigForDevice", func() {
 				},
 			}
 
-			result, err := getMapOfOpaqueDeviceConfigForDevice(decoder, configs)
+			result, err := getMapOfOpaqueDeviceConfigForDevice(context.Background(), decoder, configs, nil, nil, "tenant")
 			Expect(err).NotTo(HaveOccurred())
 			Expect(result).To(HaveLen(1))
 			Expect(result["request1"].Driver).To(Equal("netdevice"))
@@ -114,7 +134,7 @@ var _ = Describe("getMapOfOpaqueDeviceConfigForDevice", func() {
 				},
 			}
 
-			result, err := getMapOfOpaqueDeviceConfigForDevice(decoder, configs)
+			result, err := getMapOfOpaqueDeviceConfigForDevice(context.Background(), decoder, configs, nil, nil, "tenant")
 			Expect(err).NotTo(HaveOccurred())
 			Expect(result).To(HaveLen(3))
 			Expect(result["request1"].NetAttachDefName).To(Equal("shared-net"))
@@ -175,7 +195,7 @@ var _ = Describe("getMapOfOpaqueDeviceConfigForDevice", func() {
 				},
 			}
 
-			result, err := getMapOfOpaqueDeviceConfigForDevice(decoder, configs)
+			result, err := getMapOfOpaqueDeviceConfigForDevice(context.Background(), decoder, configs, nil, nil, "tenant")
 			Expect(err).NotTo(HaveOccurred())
 			Expect(result).To(HaveLen(1))
 			// Claim config should override class config
@@ -234,7 +254,7 @@ var _ = Describe("getMapOfOpaqueDeviceConfigForDevice", func() {
 				},
 			}
 
-			result, err := getMapOfOpaqueDeviceConfigForDevice(decoder, configs)
+			result, err := getMapOfOpaqueDeviceConfigForDevice(context.Background(), decoder, configs, nil, nil, "tenant")
 			Expect(err).NotTo(HaveOccurred())
 			Expect(result).To(HaveLen(1))
 			// Later config overrides driver
@@ -293,7 +313,7 @@ var _ = Describe("getMapOfOpaqueDeviceConfigForDevice", func() {
 				},
 			}
 
-			result, err := getMapOfOpaqueDeviceConfigForDevice(decoder, configs)
+			result, err := getMapOfOpaqueDeviceConfigForDevice(context.Background(), decoder, configs, nil, nil, "tenant")
 			Expect(err).NotTo(HaveOccurred())
 			Expect(result).To(HaveLen(1))
 			// Overridden field
@@ -344,7 +364,7 @@ var _ = Describe("getMapOfOpaqueDeviceConfigForDevice", func() {
 				},
 			}
 
-			result, err := getMapOfOpaqueDeviceConfigForDevice(decoder, configs)
+			result, err := getMapOfOpaqueDeviceConfigForDevice(context.Background(), decoder, configs, nil, nil, "tenant")
 			Expect(err).NotTo(HaveOccurred())
 			Expect(result).To(HaveLen(1))
 			Expect(result["request1"].Driver).To(Equal("vfio-pci"))
@@ -401,7 +421,7 @@ var _ = Describe("getMapOfOpaqueDeviceConfigForDevice", func() {
 				},
 			}
 
-			result, err := getMapOfOpaqueDeviceConfigForDevice(decoder, configs)
+			result, err := getMapOfOpaqueDeviceConfigForDevice(context.Background(), decoder, configs, nil, nil, "tenant")
 			Expect(err).NotTo(HaveOccurred())
 			Expect(result).To(HaveLen(1))
 			Expect(result).To(HaveKey("request3"))
@@ -438,7 +458,7 @@ var _ = Describe("getMapOfOpaqueDeviceConfigForDevice", func() {
 				},
 			}
 
-			_, err = getMapOfOpaqueDeviceConfigForDevice(decoder, configs)
+			_, err = getMapOfOpaqueDeviceConfigForDevice(context.Background(), decoder, configs, nil, nil, "tenant")
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("invalid config source"))
 		})
@@ -454,7 +474,7 @@ var _ = Describe("getMapOfOpaqueDeviceConfigForDevice", func() {
 				},
 			}
 
-			_, err := getMapOfOpaqueDeviceConfigForDevice(decoder, configs)
+			_, err := getMapOfOpaqueDeviceConfigForDevice(context.Background(), decoder, configs, nil, nil, "tenant")
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("only opaque parameters are supported"))
 		})
@@ -475,7 +495,7 @@ var _ = Describe("getMapOfOpaqueDeviceConfigForDevice", func() {
 				},
 			}
 
-			_, err := getMapOfOpaqueDeviceConfigForDevice(decoder, configs)
+			_, err := getMapOfOpaqueDeviceConfigForDevice(context.Background(), decoder, configs, nil, nil, "tenant")
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("error decoding config parameters"))
 		})
@@ -496,7 +516,7 @@ var _ = Describe("getMapOfOpaqueDeviceConfigForDevice", func() {
 				},
 			}
 
-			result, err := getMapOfOpaqueDeviceConfigForDevice(decoder, configs)
+			result, err := getMapOfOpaqueDeviceConfigForDevice(context.Background(), decoder, configs, nil, nil, "tenant")
 			Expect(err).NotTo(HaveOccurred())
 			Expect(result).To(BeEmpty())
 		})
@@ -526,7 +546,7 @@ var _ = Describe("getMapOfOpaqueDeviceConfigForDevice", func() {
 				},
 			}
 
-			_, err := getMapOfOpaqueDeviceConfigForDevice(decoder, configs)
+			_, err := getMapOfOpaqueDeviceConfigForDevice(context.Background(), decoder, configs, nil, nil, "tenant")
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("error decoding config parameters"))
 		})
@@ -536,7 +556,7 @@ var _ = Describe("getMapOfOpaqueDeviceConfigForDevice", func() {
 		It("should handle empty configs list", func() {
 			configs := []resourceapi.DeviceAllocationConfiguration{}
 
-			result, err := getMapOfOpaqueDeviceConfigForDevice(decoder, configs)
+			result, err := getMapOfOpaqueDeviceConfigForDevice(context.Background(), decoder, configs, nil, nil, "tenant")
 			Expect(err).NotTo(HaveOccurred())
 			Expect(result).To(BeEmpty())
 		})
@@ -568,7 +588,7 @@ var _ = Describe("getMapOfOpaqueDeviceConfigForDevice", func() {
 				},
 			}
 
-			result, err := getMapOfOpaqueDeviceConfigForDevice(decoder, configs)
+			result, err := getMapOfOpaqueDeviceConfigForDevice(context.Background(), decoder, configs, nil, nil, "tenant")
 			Expect(err).NotTo(HaveOccurred())
 			Expect(result).To(HaveKey(""))
 			Expect(result[""].Driver).To(Equal("vfio-pci"))
@@ -635,7 +655,7 @@ var _ = Describe("getMapOfOpaqueDeviceConfigForDevice", func() {
 				},
 			}
 
-			result, err := getMapOfOpaqueDeviceConfigForDevice(decoder, configs)
+			result, err := getMapOfOpaqueDeviceConfigForDevice(context.Background(), decoder, configs, nil, nil, "tenant")
 			Expect(err).NotTo(HaveOccurred())
 			Expect(result).To(HaveLen(3))
 

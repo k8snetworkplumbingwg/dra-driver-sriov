@@ -103,6 +103,26 @@ var _ = Describe("PodManager when the checkpoint cannot be written", func() {
 		Expect(got).To(Equal(devices))
 	})
 
+	It("checkpoints cleanup before exposing the devices for teardown", func() {
+		Expect(pm.Set(podUID, claimUID, devices)).To(Succeed())
+		cm.fail = true
+		got, found, err := pm.BeginClaimCleanup(claimUID)
+		Expect(err).To(HaveOccurred())
+		Expect(found).To(BeFalse())
+		Expect(got).To(BeEmpty())
+		Expect(pm.ClaimCleanupPending(claimUID)).To(BeFalse())
+		_, found = pm.Get(podUID, claimUID)
+		Expect(found).To(BeTrue())
+
+		cm.fail = false
+		got, found, err = pm.BeginClaimCleanup(claimUID)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(found).To(BeTrue())
+		Expect(got).To(Equal(devices))
+		_, found = pm.GetDevicesByPodUID(podUID)
+		Expect(found).To(BeFalse())
+	})
+
 	It("should keep the previous network data when the update fails", func() {
 		Expect(pm.Set(podUID, claimUID, devices)).To(Succeed())
 		previous := &resourceapi.NetworkDeviceData{InterfaceName: "net-old"}

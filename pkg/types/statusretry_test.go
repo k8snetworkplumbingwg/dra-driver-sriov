@@ -122,6 +122,25 @@ var _ = Describe("UpdateClaimStatusWithRetry", func() {
 		})
 	}
 
+	It("stops conflict-only retries when the cleanup context ends", func(ctx SpecContext) {
+		fake := k8sfake.NewSimpleClientset(newClaim())
+		cleanupCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		updates := 0
+		fake.PrependReactor("update", "resourceclaims", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			if !isStatusUpdate(action) {
+				return false, nil, nil
+			}
+			updates++
+			cancel()
+			return true, nil, apierrors.NewConflict(gr, claimName, errors.New("conflict during cleanup"))
+		})
+
+		err := types.UpdateClaimStatusWithConflictRetry(cleanupCtx, fake.ResourceV1().ResourceClaims(namespace), claimName, claimUID, upsert(ownDevice("dev-a", `{"vf":1}`)))
+		Expect(err).To(MatchError(context.Canceled))
+		Expect(updates).To(Equal(1))
+	})
+
 	It("applies the mutation to the fetched claim and writes it once", func() {
 		fake := k8sfake.NewSimpleClientset(newClaim(foreignDevice("dev-foreign")))
 

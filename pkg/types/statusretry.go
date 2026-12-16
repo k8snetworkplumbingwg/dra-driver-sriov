@@ -56,6 +56,20 @@ type ResourceClaimStatusClient interface {
 // ClaimStatusMutation changes a fetched claim. It reruns on every attempt, so no side effects.
 type ClaimStatusMutation func(claim *resourceapi.ResourceClaim) (changed bool, err error)
 
+// UpdateClaimStatusWithConflictRetry applies a status mutation, retrying conflicts and logging unexpected failures.
+func UpdateClaimStatusWithConflictRetry(ctx context.Context, claims ResourceClaimStatusClient, name string, uid k8stypes.UID, mutate ClaimStatusMutation) error {
+	attempt, err := claimStatusUpdateAttempt(claims, name, uid, mutate)
+	if err == nil {
+		_, err = retryClaimStatusConflicts(ctx, attempt)
+	}
+
+	if err != nil && !apierrors.IsNotFound(err) {
+		klog.FromContext(ctx).Error(err, "Failed to update claim status", "claim", uid, "name", name)
+	}
+
+	return err
+}
+
 // UpdateClaimStatusWithRetry gets the claim, applies mutate and updates the
 // status, retrying a conflict at once and a transient error after a backoff
 // step. It stops on a permanent error, a mutation error or a recreated claim,
@@ -68,51 +82,15 @@ func UpdateClaimStatusWithRetry(
 	backoff wait.Backoff,
 	mutate ClaimStatusMutation,
 ) error {
-	if name == "" || uid == "" {
-		return fmt.Errorf("claim status update needs the claim name and UID, got name %q and UID %q", name, uid)
-	}
-	if mutate == nil {
-		return fmt.Errorf("claim status update for %s needs a mutation", name)
+	attempt, err := claimStatusUpdateAttempt(claims, name, uid, mutate)
+	if err != nil {
+		return err
 	}
 	logger := klog.FromContext(ctx).WithName("UpdateClaimStatusWithRetry")
 
-	var mutationErr error
-	attempt := func(ctx context.Context) error {
-		claim, err := claims.Get(ctx, name, metav1.GetOptions{})
-		if err != nil {
-			return err
-		}
-		// A claim recreated under the same name is a different object.
-		if claim.UID != uid {
-			return fmt.Errorf("claim %s was replaced (UID %s is now %s): %w",
-				name, uid, claim.UID,
-				apierrors.NewNotFound(resourceapi.Resource("resourceclaims"), name))
-		}
-
-		changed, err := mutate(claim)
-		if err != nil {
-			mutationErr = err
-			return err
-		}
-		if !changed {
-			logger.V(2).Info("Claim status already up to date", "claim", uid)
-			return nil
-		}
-
-		_, err = claims.UpdateStatus(ctx, claim, metav1.UpdateOptions{})
-		return err
-	}
-
 	var lastErr error
-	err := wait.ExponentialBackoffWithContext(ctx, backoff, func(ctx context.Context) (bool, error) {
-		var err error
-		for range conflictRetries {
-			err = attempt(ctx)
-			// A mutation is deterministic, so a failed one is not retried.
-			if mutationErr != nil || !apierrors.IsConflict(err) {
-				break
-			}
-		}
+	err = wait.ExponentialBackoffWithContext(ctx, backoff, func(ctx context.Context) (bool, error) {
+		mutationFailed, err := retryClaimStatusConflicts(ctx, attempt)
 		if err == nil {
 			return true, nil
 		}
@@ -121,7 +99,7 @@ func UpdateClaimStatusWithRetry(
 			return false, ctx.Err()
 		}
 		lastErr = err
-		if mutationErr != nil || IsPermanentStatusUpdateError(err) {
+		if mutationFailed || IsPermanentStatusUpdateError(err) {
 			return false, err
 		}
 		logger.V(2).Info("Retrying claim status update", "claim", uid, "error", err.Error())
@@ -136,4 +114,59 @@ func UpdateClaimStatusWithRetry(
 		return lastErr
 	}
 	return err
+}
+
+// retryClaimStatusConflicts refetches the claim after a conflict within the retry limit and context budget.
+func retryClaimStatusConflicts(ctx context.Context, attempt func(context.Context) (bool, error)) (bool, error) {
+	var err error
+	for range conflictRetries {
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+
+		var mutationFailed bool
+		mutationFailed, err = attempt(ctx)
+		// A mutation is deterministic, so a failed one is not retried.
+		if mutationFailed || !apierrors.IsConflict(err) {
+			return mutationFailed, err
+		}
+	}
+	return false, err
+}
+
+// claimStatusUpdateAttempt builds an attempt that distinguishes mutation failures from API errors.
+func claimStatusUpdateAttempt(claims ResourceClaimStatusClient, name string, uid k8stypes.UID, mutate ClaimStatusMutation) (func(context.Context) (bool, error), error) {
+	if name == "" || uid == "" {
+		return nil, fmt.Errorf("claim status update needs the claim name and UID, got name %q and UID %q", name, uid)
+	}
+
+	if mutate == nil {
+		return nil, fmt.Errorf("claim status update for %s needs a mutation", name)
+	}
+
+	return func(ctx context.Context) (bool, error) {
+		claim, err := claims.Get(ctx, name, metav1.GetOptions{})
+		if err != nil {
+			return false, err
+		}
+
+		// A claim recreated under the same name is a different object.
+		if claim.UID != uid {
+			return false, fmt.Errorf("claim %s was replaced (UID %s is now %s): %w",
+				name, uid, claim.UID,
+				apierrors.NewNotFound(resourceapi.Resource("resourceclaims"), name))
+		}
+
+		changed, err := mutate(claim)
+		if err != nil {
+			return true, err
+		}
+		if !changed {
+			klog.FromContext(ctx).V(2).Info("Claim status already up to date", "claim", uid)
+			return false, nil
+		}
+
+		_, err = claims.UpdateStatus(ctx, claim, metav1.UpdateOptions{})
+		return false, err
+	}, nil
 }

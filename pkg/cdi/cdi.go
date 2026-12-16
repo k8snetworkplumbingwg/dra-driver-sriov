@@ -3,8 +3,11 @@ package cdi
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 
+	"k8s.io/apimachinery/pkg/api/equality"
+	"k8s.io/klog/v2"
 	cdiapi "tags.cncf.io/container-device-interface/pkg/cdi"
 	cdiparser "tags.cncf.io/container-device-interface/pkg/parser"
 	cdispec "tags.cncf.io/container-device-interface/specs-go"
@@ -19,27 +22,46 @@ const (
 	cdiKind   = cdiVendor + "/" + cdiClass
 
 	cdiCommonDeviceName = "dra-driver-sriov"
+	specExtension       = ".yaml"
+	stagingDirPrefix    = ".dra-cdi-"
 )
 
 type Handler struct {
-	cache *cdiapi.Cache
+	rootPath string
 }
 
 // NewHandler returns a Handler that writes and removes CDI Spec files.
 func NewHandler(cdiRootPath string) (*Handler, error) {
-	// Nothing reads this cache back, so the auto-refresh watcher is unnecessary.
-	cache, err := cdiapi.NewCache(
-		cdiapi.WithSpecDirs(cdiRootPath),
-		cdiapi.WithAutoRefresh(false),
-	)
+	rootPath, err := filepath.Abs(cdiRootPath)
 	if err != nil {
-		return nil, fmt.Errorf("unable to create a new CDI cache: %w", err)
+		return nil, fmt.Errorf("resolve CDI spec directory: %w", err)
 	}
-	handler := &Handler{
-		cache: cache,
+	removeStagingDirs(rootPath)
+
+	return &Handler{rootPath: rootPath}, nil
+}
+
+// removeStagingDirs clears staging at startup, assuming the node plugin is the sole writer.
+func removeStagingDirs(rootPath string) {
+	dirs, err := os.ReadDir(rootPath)
+	if os.IsNotExist(err) {
+		return
+	}
+	if err != nil {
+		klog.ErrorS(err, "Could not inspect CDI staging directories", "path", rootPath)
+		return
 	}
 
-	return handler, nil
+	for _, dir := range dirs {
+		if !dir.IsDir() || !strings.HasPrefix(dir.Name(), stagingDirPrefix) {
+			continue
+		}
+
+		path := filepath.Join(rootPath, dir.Name())
+		if err := os.RemoveAll(path); err != nil {
+			klog.ErrorS(err, "Could not remove CDI staging directory", "path", path)
+		}
+	}
 }
 
 // NOT used right now
@@ -70,10 +92,21 @@ func (cdi *Handler) CreateCommonSpecFile() error {
 		return fmt.Errorf("failed to generate Spec name: %w", err)
 	}
 
-	return cdi.cache.WriteSpec(spec, specName)
+	return cdi.writeSpec(spec, specName)
 }
 
+// CreateClaimSpecFile writes the CDI spec for a claim's prepared devices.
 func (cdi *Handler) CreateClaimSpecFile(preparedDevices types.PreparedDevices) error {
+	return cdi.writeClaimSpec(preparedDevices, false)
+}
+
+// EnsureClaimSpecFile reuses a cached claim's CDI spec if its devices and edits match.
+func (cdi *Handler) EnsureClaimSpecFile(preparedDevices types.PreparedDevices) error {
+	return cdi.writeClaimSpec(preparedDevices, true)
+}
+
+// writeClaimSpec builds a claim spec and reuses a matching file when reuse is true.
+func (cdi *Handler) writeClaimSpec(preparedDevices types.PreparedDevices, reuse bool) error {
 	claimUID := string(preparedDevices[0].ClaimNamespacedName.UID)
 	specName := cdiapi.GenerateTransientSpecName(cdiVendor, cdiClass, claimUID)
 
@@ -96,7 +129,13 @@ func (cdi *Handler) CreateClaimSpecFile(preparedDevices types.PreparedDevices) e
 	}
 	spec.Version = minVersion
 
-	return cdi.cache.WriteSpec(spec, specName)
+	if reuse {
+		old, err := cdiapi.ReadSpec(filepath.Join(cdi.rootPath, specName+specExtension), 0)
+		if err == nil && old.Kind == spec.Kind && equality.Semantic.DeepEqual(old.Devices, spec.Devices) {
+			return nil
+		}
+	}
+	return cdi.writeSpec(spec, specName)
 }
 
 func (cdi *Handler) CreateGlobalPodSpecFile(podUID string, pciAddresses []string) error {
@@ -121,12 +160,46 @@ func (cdi *Handler) CreateGlobalPodSpecFile(podUID string, pciAddresses []string
 	}
 	spec.Version = minVersion
 
-	return cdi.cache.WriteSpec(spec, specName)
+	return cdi.writeSpec(spec, specName)
 }
 
+// writeSpec publishes a CDI spec atomically and cleans up its staging files.
+func (cdi *Handler) writeSpec(spec *cdispec.Spec, name string) error {
+	if err := os.MkdirAll(cdi.rootPath, 0755); err != nil {
+		return fmt.Errorf("create CDI spec directory: %w", err)
+	}
+
+	// Stage each write separately so CDI's temporary files are also removed on failure.
+	staging, err := os.MkdirTemp(cdi.rootPath, stagingDirPrefix)
+	if err != nil {
+		return fmt.Errorf("create CDI staging directory: %w", err)
+	}
+	defer os.RemoveAll(staging)
+
+	cache, err := cdiapi.NewCache(cdiapi.WithSpecDirs(staging), cdiapi.WithAutoRefresh(false))
+	if err != nil {
+		return err
+	}
+
+	name += specExtension
+	if err := cache.WriteSpec(spec, name); err != nil {
+		return err
+	}
+
+	if err := os.Rename(filepath.Join(staging, name), filepath.Join(cdi.rootPath, name)); err != nil {
+		return fmt.Errorf("publish CDI spec %s: %w", name, err)
+	}
+	return nil
+}
+
+// DeleteSpecFile removes the spec for a claim or Pod UID and succeeds if it is already absent.
 func (cdi *Handler) DeleteSpecFile(uid string) error {
 	specName := cdiapi.GenerateTransientSpecName(cdiVendor, cdiClass, uid)
-	return cdi.cache.RemoveSpec(specName)
+	err := os.Remove(filepath.Join(cdi.rootPath, specName+specExtension))
+	if os.IsNotExist(err) {
+		return nil
+	}
+	return err
 }
 
 func (cdi *Handler) GetClaimDevices(claimUID string, device string) string {

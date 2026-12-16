@@ -2,6 +2,10 @@ package cdi_test
 
 import (
 	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -46,6 +50,29 @@ var _ = Describe("CDI Handler", func() {
 	})
 
 	Context("NewHandler", func() {
+		It("cleans up driver staging directories at startup", func() {
+			stagingDirs := []string{filepath.Join(tempDir, ".dra-cdi-first"), filepath.Join(tempDir, ".dra-cdi-second")}
+			unrelated := filepath.Join(tempDir, "unrelated")
+			for _, dir := range append(stagingDirs, unrelated) {
+				Expect(os.Mkdir(dir, 0700)).To(Succeed())
+				Expect(os.WriteFile(filepath.Join(dir, "spec.tmp"), []byte("partial"), 0600)).To(Succeed())
+			}
+			published := filepath.Join(tempDir, "published.yaml")
+			Expect(os.WriteFile(published, []byte("published"), 0600)).To(Succeed())
+			prefixedFile := filepath.Join(tempDir, ".dra-cdi-file")
+			Expect(os.WriteFile(prefixedFile, []byte("unrelated"), 0600)).To(Succeed())
+
+			_, err := cdi.NewHandler(tempDir)
+			Expect(err).NotTo(HaveOccurred())
+			for _, dir := range stagingDirs {
+				_, err := os.Lstat(dir)
+				Expect(err).To(MatchError(os.ErrNotExist))
+			}
+			Expect(unrelated).To(BeADirectory())
+			Expect(published).To(BeAnExistingFile())
+			Expect(prefixedFile).To(BeAnExistingFile())
+		})
+
 		It("should create handler with valid CDI root path", func() {
 			h, err := cdi.NewHandler(tempDir)
 			Expect(err).NotTo(HaveOccurred())
@@ -170,6 +197,39 @@ var _ = Describe("CDI Handler", func() {
 	})
 
 	Context("CreateGlobalPodSpecFile", func() {
+		const failedWriteSpec = "cleans up temporary files after a failed spec write"
+		It(failedWriteSpec, func(ctx SpecContext) {
+			const child = "DRA_CDI_WRITE_LIMIT_SUBPROCESS"
+			// Run just this spec in a subprocess to confine the file size limit.
+			if os.Getenv(child) != "1" {
+				cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestCDI$", "-ginkgo.focus="+failedWriteSpec+"$", "-ginkgo.no-color")
+				cmd.Env = append(os.Environ(), child+"=1")
+				out, err := cmd.CombinedOutput()
+				Expect(err).NotTo(HaveOccurred(), "%s", out)
+				Expect(string(out)).To(ContainSubstring("1 Passed"))
+				return
+			}
+
+			Expect(handler.CreateGlobalPodSpecFile(podUID, []string{pciAddress1})).To(Succeed())
+			files, err := os.ReadDir(tempDir)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(files).To(HaveLen(1))
+			name := files[0].Name()
+			path := filepath.Join(tempDir, name)
+			before, err := os.ReadFile(path)
+			Expect(err).NotTo(HaveOccurred())
+
+			Expect(syscall.Setrlimit(syscall.RLIMIT_FSIZE, &syscall.Rlimit{Cur: 1024, Max: 1024})).To(Succeed())
+			Expect(handler.CreateGlobalPodSpecFile(podUID, []string{strings.Repeat("x", 4096)})).To(MatchError(syscall.EFBIG))
+			after, err := os.ReadFile(path)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(after).To(Equal(before))
+			files, err = os.ReadDir(tempDir)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(files).To(HaveLen(1))
+			Expect(files[0].Name()).To(Equal(name))
+		})
+
 		It("should create global pod spec file successfully", func() {
 			pciAddresses := []string{pciAddress1, pciAddress2}
 

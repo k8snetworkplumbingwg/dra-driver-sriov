@@ -29,18 +29,26 @@ const (
 	DriverName                 = "sriovnetwork.k8snetworkplumbingwg.io"
 	DriverPluginCheckpointFile = "checkpoint.json"
 	MultusAttributePrefix      = "k8s.cni.cncf.io"
+	DefaultInterfacePrefix     = "vfnet"
 
-	AttributePciAddress         = DriverName + "/pciAddress"
-	AttributePFName             = DriverName + "/PFName"
-	AttributeEswitchMode        = DriverName + "/EswitchMode"
-	AttributeVendorID           = DriverName + "/vendor"
-	AttributeDeviceID           = DriverName + "/deviceID"
-	AttributePFDeviceID         = DriverName + "/pfDeviceID"
-	AttributeVFID               = DriverName + "/vfID"
-	AttributeResourceName       = DriverName + "/resourceName"
-	AttributeLinkType           = DriverName + "/linkType"
-	AttributeRDMACapable        = DriverName + "/rdmaCapable"
-	AttributeInterfaceName      = DriverName + "/interfaceName"
+	PodResource = "pods"
+
+	AttributePciAddress    = DriverName + "/pciAddress"
+	AttributePFName        = DriverName + "/PFName"
+	AttributeEswitchMode   = DriverName + "/EswitchMode"
+	AttributeVendorID      = DriverName + "/vendor"
+	AttributeDeviceID      = DriverName + "/deviceID"
+	AttributePFDeviceID    = DriverName + "/pfDeviceID"
+	AttributeVFID          = DriverName + "/vfID"
+	AttributeResourceName  = DriverName + "/resourceName"
+	AttributeLinkType      = DriverName + "/linkType"
+	AttributeRDMACapable   = DriverName + "/rdmaCapable"
+	AttributeInterfaceName = DriverName + "/interfaceName"
+
+	// Administrators can publish both attributes to select an existing NAD for the device.
+	AttributeNetAttachDefName      = DriverName + "/netAttachDefName"
+	AttributeNetAttachDefNamespace = DriverName + "/netAttachDefNamespace"
+
 	AttributeMultusDeviceID     = MultusAttributePrefix + "/deviceID"
 	AttributeMultusResourceName = MultusAttributePrefix + "/resourceName"
 	// Use upstream Kubernetes standard attribute prefix for pciAddress
@@ -69,6 +77,12 @@ const (
 
 	// RDMA device constants
 	SysClassInfiniband = "/sys/class/infiniband"
+)
+
+// Multus annotations on NADs and Pods.
+const (
+	MultusResourceNameAnnotation = "k8s.v1.cni.cncf.io/resourceName"
+	MultusNetworksAnnotation     = "k8s.v1.cni.cncf.io/networks"
 )
 
 // Kubernetes standard attributes
@@ -103,6 +117,16 @@ const (
 	ConfigurationModeStandalone ConfigurationMode = "STANDALONE"
 	ConfigurationModeMultus     ConfigurationMode = "MULTUS"
 )
+
+// IsStandaloneMode reports whether the configured mode is STANDALONE or empty.
+func IsStandaloneMode(mode string) bool {
+	return mode == "" || ConfigurationMode(mode) == ConfigurationModeStandalone
+}
+
+// IsMultusMode reports whether the configured mode is MULTUS.
+func IsMultusMode(mode string) bool {
+	return ConfigurationMode(mode) == ConfigurationModeMultus
+}
 
 // DefaultPrepareStatusTimeout bounds the claim status writes of one prepare call.
 const DefaultPrepareStatusTimeout = 10 * time.Second
