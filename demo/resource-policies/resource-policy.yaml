@@ -1,0 +1,153 @@
+# DeviceAttributes define extra attributes applied to devices matched by a policy config.
+# Policies reference DeviceAttributes via label selectors.
+apiVersion: sriovnetwork.k8snetworkplumbingwg.io/v1alpha1
+kind: DeviceAttributes
+metadata:
+  name: eth0-attrs
+  namespace: dra-driver-sriov
+  labels:
+    pool: eth0-resource
+spec:
+  attributes:
+    sriovnetwork.k8snetworkplumbingwg.io/resourceName:
+      string: "eth0_resource"
+---
+apiVersion: sriovnetwork.k8snetworkplumbingwg.io/v1alpha1
+kind: DeviceAttributes
+metadata:
+  name: eth1-attrs
+  namespace: dra-driver-sriov
+  labels:
+    pool: eth1-resource
+spec:
+  attributes:
+    sriovnetwork.k8snetworkplumbingwg.io/resourceName:
+      string: "eth1_resource"
+---
+apiVersion: sriovnetwork.k8snetworkplumbingwg.io/v1alpha1
+kind: SriovResourcePolicy
+metadata:
+  name: example-resource-policy
+  namespace: dra-driver-sriov
+spec:
+  # NodeSelector to match SR-IOV-capable nodes (uses v1.NodeSelector).
+  # Omit or leave empty to match all nodes.
+  nodeSelector:
+    nodeSelectorTerms:
+    - matchExpressions:
+      - key: feature.node.kubernetes.io/network-sriov.capable
+        operator: In
+        values:
+        - "true"
+  # Configs define multiple resource configurations
+  configs:
+  - # First config for eth0 device
+    deviceAttributesSelector:
+      matchLabels:
+        pool: eth0-resource
+    resourceFilters:
+    - vendors: ["8086"]
+      pfNames: ["eth0"]
+      # Filter by PF PCI addresses (optional)
+      # pfPciAddresses: ["0000:01:00.0"]
+      # Filter by driver names (optional)
+      # drivers: ["vfio-pci", "igb_uio"]
+      # Filter by NIC link type (optional): "eth", "ib", "ethernet", or "infiniband"
+      # linkType: eth
+  - # Second config for eth1 device
+    deviceAttributesSelector:
+      matchLabels:
+        pool: eth1-resource
+    resourceFilters:
+    - vendors: ["8086"]
+      pfNames: ["eth1"]
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: vf-test4
+---
+apiVersion: k8s.cni.cncf.io/v1
+kind: NetworkAttachmentDefinition
+metadata:
+  name: vf-test1
+  namespace: vf-test4
+spec:
+  config: |-
+    {
+        "cniVersion": "1.0.0",
+        "name": "vf-test1",
+        "type": "sriov",
+        "vlan": 0,
+        "spoofchk": "on",
+        "trust": "on",
+        "vlanQoS": 0,
+        "logLevel": "info",
+        "ipam": {
+            "type": "host-local",
+            "ranges": [
+                [
+                    {
+                        "subnet": "10.0.1.0/24"
+                    }
+                ]
+            ]
+        }
+    }
+---
+apiVersion: resource.k8s.io/v1
+kind: ResourceClaimTemplate
+metadata:
+  namespace: vf-test4
+  name: single-vf
+spec:
+  spec:
+    devices:
+      requests:
+      - name: vf
+        exactly:
+          deviceClassName: sriovnetwork.k8snetworkplumbingwg.io
+          count: 1
+          selectors:
+          - cel:
+              expression: device.attributes["sriovnetwork.k8snetworkplumbingwg.io"].resourceName == "eth1_resource"
+      config:
+      - requests: ["vf"]
+        opaque:
+          driver: sriovnetwork.k8snetworkplumbingwg.io
+          parameters:
+            apiVersion: sriovnetwork.k8snetworkplumbingwg.io/v1alpha1
+            kind: VfConfig
+            ifName: net1
+            netAttachDefName: vf-test1
+
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  namespace: vf-test4
+  name: pod0
+  labels:
+    app: pod
+spec:
+  terminationGracePeriodSeconds: 2
+  containers:
+  - name: ctr0
+    image: quay.io/schseba/toolbox:latest
+    command:
+      - /bin/bash
+      - -c
+      - sleep INF
+    securityContext:
+      runAsUser: 0
+      allowPrivilegeEscalation: true
+      capabilities:
+        add:
+          - NET_ADMIN
+          - NET_RAW
+    resources:
+      claims:
+      - name: vf
+  resourceClaims:
+  - name: vf
+    resourceClaimTemplateName: single-vf
