@@ -134,12 +134,13 @@ Inventory those nodes using retained installation/rollout records and Pod
 placement/start history, including previous installations and former DaemonSet
 placements. The current Pod list, node selectors, affinity and tolerations alone
 do not establish where the plugin ran previously.
-On every node that ran the plugin, verify both checkpoint maps are empty (adjust
-the host plugin path if configured differently):
+On every node that ran the plugin, verify the prepared-device, cleanup-pending,
+and provenance maps are empty (adjust the host plugin path if configured differently):
 
 ```bash
 sudo jq -e '
   ((.v1.preparedClaimsByPodUID // {}) | length) == 0 and
+  ((.v1.claimsPendingCleanup // {}) | length) == 0 and
   ((.v1.preparedClaimProvenance // {}) | length) == 0
 ' /var/lib/kubelet/plugins/sriovnetwork.k8snetworkplumbingwg.io/checkpoint.json
 ```

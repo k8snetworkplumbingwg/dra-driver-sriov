@@ -19,7 +19,6 @@ import (
 
 	nadv1 "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
 	cdiapi "tags.cncf.io/container-device-interface/pkg/cdi"
-	cdispec "tags.cncf.io/container-device-interface/specs-go"
 
 	corev1 "k8s.io/api/core/v1"
 	resourceapi "k8s.io/api/resource/v1"
@@ -31,7 +30,6 @@ import (
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/dynamic-resource-allocation/kubeletplugin"
-	drapbv1 "k8s.io/kubelet/pkg/apis/dra/v1beta1"
 	"k8s.io/kubernetes/pkg/kubelet/checkpointmanager"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	crfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -82,6 +80,7 @@ var _ = Describe("PrepareResourceClaims status write", func() {
 		info        *mockstate.MockDeviceInfoStore
 		origHelpers host.Interface
 		bindDelay   time.Duration
+		cdiDir      string
 		boundPCI    []string
 		fake        *k8sfake.Clientset
 		d           *Driver
@@ -95,7 +94,7 @@ var _ = Describe("PrepareResourceClaims status write", func() {
 				Allocation: &resourceapi.AllocationResult{
 					Devices: resourceapi.DeviceAllocationResult{
 						Results: []resourceapi.DeviceRequestAllocationResult{
-							{Request: "vf", Driver: consts.DriverName, Pool: "pool-a", Device: device},
+							{Request: "vf", Driver: consts.DriverName, Pool: "node", Device: device},
 						},
 					},
 				},
@@ -184,7 +183,8 @@ var _ = Describe("PrepareResourceClaims status write", func() {
 			KubeletPluginsDirectoryPath: GinkgoT().TempDir(),
 			DefaultInterfacePrefix:      "net",
 		}, K8sClient: flags.ClientSets{Client: crfake.NewClientBuilder().WithScheme(scheme).WithObjects(nad).Build()}}
-		cdiHandler, err := cdi.NewHandler(GinkgoT().TempDir())
+		cdiDir = GinkgoT().TempDir()
+		cdiHandler, err := cdi.NewHandler(cdiDir)
 		Expect(err).NotTo(HaveOccurred())
 		info = mockstate.NewMockDeviceInfoStore(mockCtrl)
 		manager, err := devicestate.NewManager(cfg, cdiHandler, info)
@@ -377,7 +377,7 @@ var _ = Describe("PrepareResourceClaims status write", func() {
 		replace("different-after-success", resource)
 		Expect(prepare()).To(Succeed())
 	})
-	It("rolls back every claim of the Pod when one claim fails, including an earlier preparation", func(ctx SpecContext) {
+	It("preserves a verified earlier preparation when another claim fails", func(ctx SpecContext) {
 		const resource, network, fabric = "example.com/rail", "rail", "fabric"
 		attrs := map[resourceapi.QualifiedName]resourceapi.DeviceAttribute{
 			consts.AttributeMultusResourceName:    {StringValue: new(resource)},
@@ -389,8 +389,8 @@ var _ = Describe("PrepareResourceClaims status write", func() {
 		})).To(Succeed())
 		vf := vfs[0]
 		mockHost.EXPECT().GetRDMADevicesForPCI(vf.PciAddress).Return(nil)
-		// Once while preparing, once while rolling the preparation back.
-		info.EXPECT().CleanDeviceInfoForDP(resource, vf.PciAddress).Times(2)
+		// Cached preparation must not trigger device-info cleanup.
+		info.EXPECT().CleanDeviceInfoForDP(resource, vf.PciAddress)
 		info.EXPECT().SaveDeviceInfoForDP(resource, vf.PciAddress, gomock.Any())
 		selection := func() string {
 			pod, err := fake.CoreV1().Pods(namespace).Get(ctx, "pod", metav1.GetOptions{})
@@ -407,17 +407,51 @@ var _ = Describe("PrepareResourceClaims status write", func() {
 		_, found := d.podManager.Get(podUID, claimA.UID)
 		Expect(found).To(BeTrue())
 
-		// A retry that adds a failing claim must roll the whole Pod back, including
-		// the claim an earlier call prepared, and must not touch the annotation.
+		// A retry that adds a failing claim preserves the earlier preparation and annotation.
 		failing := newClaim("claim-failing", "missing-device")
 		results, err := d.PrepareResourceClaims(ctx, []*resourceapi.ResourceClaim{claimA, failing})
 		Expect(err).To(MatchError(ContainSubstring("missing-device not found in allocatable devices")))
 		Expect(results[failing.UID].Err).To(MatchError(ContainSubstring("missing-device not found in allocatable devices")))
 		_, found = d.podManager.Get(podUID, claimA.UID)
-		Expect(found).To(BeFalse(), "the earlier prepared claim must be rolled back with the Pod")
+		Expect(found).To(BeTrue(), "a verified earlier preparation must remain available")
 		Expect(selection()).To(Equal(published), "the published selection must be left as the last successful prepare wrote it")
 	})
-	DescribeTable("rolls back the whole Pod when publishing the Multus selection fails", func(ctx SpecContext, patchApplied bool) {
+	It("retains verified CDI addresses when a later claim's Multus publication fails", func(ctx SpecContext) {
+		const resource, network, fabric = "example.com/rail", "rail", "fabric"
+		attributes := map[resourceapi.QualifiedName]resourceapi.DeviceAttribute{
+			consts.AttributeMultusResourceName:    {StringValue: new(resource)},
+			consts.AttributeNetAttachDefName:      {StringValue: new(network)},
+			consts.AttributeNetAttachDefNamespace: {StringValue: new(fabric)},
+		}
+		Expect(d.deviceStateManager.UpdatePolicyDevices(ctx, map[string]map[resourceapi.QualifiedName]resourceapi.DeviceAttribute{
+			deviceNames[0]: attributes, deviceNames[1]: attributes,
+		})).To(Succeed())
+		for i, vf := range vfs {
+			mockHost.EXPECT().GetRDMADevicesForPCI(vf.PciAddress).Return(nil)
+			info.EXPECT().SaveDeviceInfoForDP(resource, vf.PciAddress, gomock.Any())
+			info.EXPECT().CleanDeviceInfoForDP(resource, vf.PciAddress).Times(i + 1)
+		}
+		claimA, claimB := getClaim("claim-a"), getClaim("claim-b")
+		result, err := d.PrepareResourceClaims(ctx, []*resourceapi.ResourceClaim{claimA})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(result[claimA.UID].Err).NotTo(HaveOccurred())
+		path := filepath.Join(cdiDir, cdiapi.GenerateTransientSpecName(consts.DriverName, "vf", string(podUID))+".yaml")
+		published, err := os.ReadFile(path)
+		Expect(err).NotTo(HaveOccurred())
+		fake.PrependReactor("patch", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, errors.New("Pod patch failed")
+		})
+		_, err = d.PrepareResourceClaims(ctx, []*resourceapi.ResourceClaim{claimA, claimB})
+		Expect(err).To(MatchError(ContainSubstring("Pod patch failed")))
+		_, found := d.podManager.Get(podUID, claimA.UID)
+		Expect(found).To(BeTrue())
+		_, found = d.podManager.Get(podUID, claimB.UID)
+		Expect(found).To(BeFalse())
+		retained, err := os.ReadFile(path)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(retained).To(Equal(published))
+	})
+	DescribeTable("rolls back new preparation when publishing the Multus selection fails", func(ctx SpecContext, patchApplied bool) {
 		const resource, network, fabric = "example.com/rail", "rail", "fabric"
 		attrs := map[resourceapi.QualifiedName]resourceapi.DeviceAttribute{
 			consts.AttributeMultusResourceName:    {StringValue: new(resource)},
@@ -493,7 +527,7 @@ var _ = Describe("PrepareResourceClaims status write", func() {
 		claim.Status.Allocation.Devices.Config = []resourceapi.DeviceAllocationConfiguration{
 			vfAllocationConfig(resourceapi.AllocationConfigSourceClass, config),
 		}
-		other := resourceapi.AllocatedDeviceStatus{Driver: "example.com/other", Pool: "pool-a", Device: deviceNames[0]}
+		other := resourceapi.AllocatedDeviceStatus{Driver: "example.com/other", Pool: "node", Device: deviceNames[0]}
 		claim.Status.Devices = []resourceapi.AllocatedDeviceStatus{other}
 		_, err := fake.ResourceV1().ResourceClaims(namespace).UpdateStatus(ctx, claim, metav1.UpdateOptions{})
 		Expect(err).NotTo(HaveOccurred())
@@ -536,9 +570,8 @@ var _ = Describe("PrepareResourceClaims status write", func() {
 			Expect(d.config.K8sClient.Delete(ctx, &nadv1.NetworkAttachmentDefinition{
 				ObjectMeta: metav1.ObjectMeta{Namespace: fabric, Name: network},
 			})).To(Succeed())
-			_, err = d.PrepareResourceClaims(ctx, []*resourceapi.ResourceClaim{claim})
-			Expect(err).To(MatchError(ContainSubstring(network)))
-			Expect(err.Error()).NotTo(ContainSubstring("cannot remove status"))
+			err = d.rollbackPreparedClaims(ctx, []*resourceapi.ResourceClaim{claim})
+			Expect(err).NotTo(HaveOccurred())
 		} else {
 			if path == "pending" {
 				_, found, err := d.podManager.BeginClaimCleanup(claim.UID)
@@ -570,38 +603,21 @@ var _ = Describe("PrepareResourceClaims status write", func() {
 		Entry("when rolling back a deleting claim", "rollback", true, 0, 1, true),
 		Entry("when finishing a deleting claim's pending cleanup", "pending", true, 0, 1, true),
 	)
-	DescribeTable("rolls back a new claim when another claim for the Pod is pending cleanup", func(ctx SpecContext, failCleanup bool) {
+	It("rejects a new claim before binding while another claim is pending cleanup", func(ctx SpecContext) {
 		sibling := getClaim("claim-b")
-		Expect(d.podManager.Set(podUID, sibling.UID, nil)).To(Succeed())
-		_, pending, err := d.podManager.BeginClaimCleanup(sibling.UID)
+		Expect(d.podManager.Set(podUID, sibling.UID, nil, nil)).To(Succeed())
+		_, found, err := d.podManager.BeginClaimCleanup(sibling.UID)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(pending).To(BeTrue())
-
+		Expect(found).To(BeTrue())
 		claim := getClaim("claim-a")
-		if failCleanup {
-			const resource = "example.com/rail"
-			pci := vfs[0].PciAddress
-			Expect(d.deviceStateManager.UpdatePolicyDevices(ctx, map[string]map[resourceapi.QualifiedName]resourceapi.DeviceAttribute{
-				deviceNames[0]: {consts.AttributeMultusResourceName: {StringValue: new(resource)}},
-			})).To(Succeed())
-			mockHost.EXPECT().GetRDMADevicesForPCI(pci).Return(nil)
-			info.EXPECT().CleanDeviceInfoForDP(resource, pci)
-			info.EXPECT().SaveDeviceInfoForDP(resource, pci, gomock.Any())
-			info.EXPECT().CleanDeviceInfoForDP(resource, pci).Return(errors.New("test cleanup failure"))
-		}
-		_, err = d.PrepareResourceClaims(ctx, []*resourceapi.ResourceClaim{claim})
-		Expect(err).To(MatchError(ContainSubstring("no prepared devices found for pod")))
-		if failCleanup {
-			Expect(err).To(MatchError(ContainSubstring("test cleanup failure")))
-		}
-		_, found := d.podManager.Get(podUID, claim.UID)
-		Expect(found).To(BeFalse())
+		result, err := d.PrepareResourceClaims(ctx, []*resourceapi.ResourceClaim{claim})
+		Expect(err).To(MatchError(ContainSubstring("legacy prepared state blocks new preparation")))
+		Expect(result[claim.UID].Devices).To(BeEmpty())
+		Expect(boundPCI).To(BeEmpty())
 		Expect(d.podManager.ClaimCleanupPending(sibling.UID)).To(BeTrue())
-		Expect(d.podManager.ClaimCleanupPending(claim.UID)).To(Equal(failCleanup))
-	},
-		Entry("with successful cleanup", false),
-		Entry("with failed cleanup", true),
-	)
+		Expect(d.podManager.ClaimCleanupPending(claim.UID)).To(BeFalse())
+	})
+
 	It("automatically attaches a mapped VF in MULTUS mode", func(ctx SpecContext) {
 		const resource, network, fabric = "example.com/rail", "rail", "fabric"
 		Expect(d.deviceStateManager.UpdatePolicyDevices(ctx, map[string]map[resourceapi.QualifiedName]resourceapi.DeviceAttribute{
@@ -621,7 +637,7 @@ var _ = Describe("PrepareResourceClaims status write", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(pod.Annotations[consts.MultusNetworksAnnotation]).To(ContainSubstring(network))
 	})
-	It("only rejects a class NAD redirect for requests with an eligible VF", func(ctx SpecContext) {
+	It("rejects claim NAD overrides before checking Multus eligibility", func(ctx SpecContext) {
 		claim := getClaim("claim-a")
 		class := configapi.DefaultVfConfig()
 		class.NetAttachDefName = "rail"
@@ -633,23 +649,11 @@ var _ = Describe("PrepareResourceClaims status write", func() {
 		}
 		result, err := d.PrepareResourceClaims(ctx, []*resourceapi.ResourceClaim{claim})
 		Expect(err).NotTo(HaveOccurred())
-		Expect(result[claim.UID].Devices).To(HaveLen(1))
-
-		// One eligible VF is enough to protect the class's NAD for this request.
-		pci := vfs[1].PciAddress
-		resource := "example.com/rail"
-		Expect(d.deviceStateManager.UpdatePolicyDevices(ctx, map[string]map[resourceapi.QualifiedName]resourceapi.DeviceAttribute{
-			deviceNames[1]: {
-				consts.AttributeMultusResourceName: {StringValue: &resource},
-				consts.AttributeMultusDeviceID:     {StringValue: &pci},
-			},
-		})).To(Succeed())
-		second := claim.Status.Allocation.Devices.Results[0]
-		second.Device = deviceNames[1]
-		claim.Status.Allocation.Devices.Results = append(claim.Status.Allocation.Devices.Results, second)
-		_, err = d.deviceStateManager.PrepareDevicesForClaim(ctx, new(int), claim)
-		Expect(err).To(MatchError(ContainSubstring("conflicts with the DeviceClass network")))
+		Expect(result[claim.UID].Err).To(MatchError(ContainSubstring("FromClaim is not allowed")))
+		Expect(result[claim.UID].Devices).To(BeEmpty())
+		Expect(boundPCI).To(BeEmpty())
 	})
+
 	DescribeTable("reprepares a VFIO claim after failed rollback and restart", func(ctx SpecContext, failDelete bool) {
 		const resource, network, fabric = "example.com/rail", "rail", "fabric"
 		pci := vfs[0].PciAddress
@@ -707,7 +711,7 @@ var _ = Describe("PrepareResourceClaims status write", func() {
 		)
 		claims := []*resourceapi.ResourceClaim{claim}
 		_, err = d.PrepareResourceClaims(ctx, claims)
-		Expect(err).To(MatchError(ContainSubstring("cleanup failed after Multus reconciliation error")))
+		Expect(err).To(MatchError(ContainSubstring("cleanup failed after Pod CDI publication error")))
 		d.podManager, err = podmanager.NewPodManager(d.config)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(d.podManager.ClaimCleanupPending(claim.UID)).To(BeTrue())
@@ -769,20 +773,10 @@ var _ = Describe("PrepareResourceClaims status write", func() {
 		cfg := &types.Config{Flags: &types.Flags{KubeletPluginsDirectoryPath: GinkgoT().TempDir()}}
 		pm, err := podmanager.NewPodManager(cfg)
 		Expect(err).NotTo(HaveOccurred())
-		d := &Driver{podManager: pm, cdi: handler}
-		claim := &resourceapi.ResourceClaim{
-			ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "claim", UID: "claim-uid"},
-			Status: resourceapi.ResourceClaimStatus{
-				Allocation:  &resourceapi.AllocationResult{},
-				ReservedFor: []resourceapi.ResourceClaimConsumerReference{{Resource: "pods", UID: "pod-uid"}},
-			},
-		}
-		device := &types.PreparedDevice{
-			ClaimNamespacedName: kubeletplugin.NamespacedObject{UID: claim.UID},
-			Device:              drapbv1.Device{DeviceName: "dev"},
-			ContainerEdits:      &cdiapi.ContainerEdits{ContainerEdits: &cdispec.ContainerEdits{Env: []string{"TEST=1"}}},
-		}
-		Expect(pm.Set("pod-uid", claim.UID, types.PreparedDevices{device})).To(Succeed())
+		d := &Driver{podManager: pm, cdi: handler, config: cfg}
+		claim, devices, meta := preparedTestClaim("claim-uid", "0000:01:00.1")
+		Expect(pm.Set("pod-uid", claim.UID, devices, meta)).To(Succeed())
+
 		specFile := func() string {
 			var found string
 			Expect(filepath.Walk(cdiDir, func(path string, info os.FileInfo, err error) error {
@@ -794,31 +788,31 @@ var _ = Describe("PrepareResourceClaims status write", func() {
 			return found
 		}
 
-		res, _ := d.prepareResourceClaim(ctx, new(int), claim)
+		res, _ := d.prepareResourceClaim(ctx, new(int), claim, nil)
 		Expect(res.Err).NotTo(HaveOccurred())
 		path := specFile()
 		Expect(path).NotTo(BeEmpty())
 		modTime := time.Unix(100, 0)
 		Expect(os.Chtimes(path, modTime, modTime)).To(Succeed())
-		res, _ = d.prepareResourceClaim(ctx, new(int), claim)
+		res, _ = d.prepareResourceClaim(ctx, new(int), claim, nil)
 		Expect(res.Err).NotTo(HaveOccurred())
 		stat, err := os.Stat(path)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(stat.ModTime().Equal(modTime)).To(BeTrue(), "a valid claim spec should not be rewritten")
 		Expect(os.Remove(path)).To(Succeed())
-		res, _ = d.prepareResourceClaim(ctx, new(int), claim)
+		res, _ = d.prepareResourceClaim(ctx, new(int), claim, nil)
 		Expect(res.Err).NotTo(HaveOccurred())
 		Expect(res.Devices).To(HaveLen(1))
 		Expect(specFile()).NotTo(BeEmpty(), "the fast path must re-create the deleted claim spec")
 
 		Expect(os.WriteFile(path, []byte("underspecified: true\n"), 0600)).To(Succeed())
-		res, _ = d.prepareResourceClaim(ctx, new(int), claim)
+		res, _ = d.prepareResourceClaim(ctx, new(int), claim, nil)
 		Expect(res.Err).NotTo(HaveOccurred())
 		_, err = cdiapi.ReadSpec(path, 0)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(os.Remove(path)).To(Succeed())
 		Expect(os.Mkdir(path, 0700)).To(Succeed())
-		res, _ = d.prepareResourceClaim(ctx, new(int), claim)
+		res, _ = d.prepareResourceClaim(ctx, new(int), claim, nil)
 		Expect(res.Err).To(HaveOccurred())
 		Expect(res.Devices).To(BeEmpty())
 	})
@@ -843,7 +837,7 @@ var _ = Describe("PrepareResourceClaims status write", func() {
 		Expect(claim.Status.Devices[0]).To(Equal(other))
 		device := &claim.Status.Devices[1]
 		Expect(device.Driver).To(Equal(consts.DriverName))
-		Expect(device.Pool).To(Equal("pool-a"))
+		Expect(device.Pool).To(Equal("node"))
 		Expect(device.Device).To(Equal(deviceNames[0]))
 		Expect(device.Data).NotTo(BeNil())
 		Expect(string(device.Data.Raw)).To(ContainSubstring(`"kind":"VfConfig"`))

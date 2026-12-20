@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"time"
 
 	"github.com/jaypipes/ghw/pkg/pci"
 	"github.com/jaypipes/pcidb"
@@ -88,7 +87,7 @@ var _ = Describe("Driver", func() {
 			Expect(result).To(BeEmpty())
 		})
 
-		It("errors when no prepared devices exist for the pod after processing", func() {
+		It("fails fast on a claim without an allocation", func() {
 			flags := &types.Flags{KubeletPluginsDirectoryPath: GinkgoT().TempDir()}
 			flags.ConfigurationMode = string(consts.ConfigurationModeMultus)
 			cfg := &types.Config{Flags: flags}
@@ -97,16 +96,18 @@ var _ = Describe("Driver", func() {
 
 			d := &Driver{podManager: pm}
 
-			// Claim with ReservedFor but no Allocation -> inner prepare will error, then final GetDevicesByPodUID fails
+			// Claim with ReservedFor but no Allocation: the per-claim error fails
+			// the whole batch (after rolling back) instead of being deferred to
+			// the pod-wide lookup.
 			claim := &resourceapi.ResourceClaim{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "rc1", UID: k8stypes.UID("rc-uid")}}
-			claim.Status.ReservedFor = []resourceapi.ResourceClaimConsumerReference{{UID: k8stypes.UID("pod-uid")}}
+			claim.Status.ReservedFor = []resourceapi.ResourceClaimConsumerReference{{Resource: "pods", UID: k8stypes.UID("pod-uid")}}
 
 			results, err := d.PrepareResourceClaims(context.Background(), []*resourceapi.ResourceClaim{claim})
 			Expect(err).NotTo(HaveOccurred())
 			Expect(results[claim.UID].Err).To(MatchError("claim not yet allocated"))
 		})
 
-		It("returns error instead of panicking when no claim contains pod info", func() {
+		It("rejects a claim without a Pod reservation", func() {
 			flags := &types.Flags{KubeletPluginsDirectoryPath: GinkgoT().TempDir()}
 			flags.ConfigurationMode = string(consts.ConfigurationModeMultus)
 			cfg := &types.Config{Flags: flags}
@@ -122,17 +123,73 @@ var _ = Describe("Driver", func() {
 				},
 			}
 
-			_, err = d.PrepareResourceClaims(context.Background(), []*resourceapi.ResourceClaim{claim})
-			Expect(err).To(HaveOccurred())
-			Expect(err.Error()).To(ContainSubstring("no pod info found for prepared claims"))
+			results, err := d.PrepareResourceClaims(context.Background(), []*resourceapi.ResourceClaim{claim})
+			Expect(err).To(MatchError(ContainSubstring("claim default/rc1/rc-uid has no reservations")))
+			Expect(err).To(MatchError(results[claim.UID].Err))
 		})
+
+		DescribeTable("reports all invalid Pod reservations before preparing any claims",
+			func(mode consts.ConfigurationMode) {
+				config := &types.Config{Flags: &types.Flags{
+					KubeletPluginsDirectoryPath: GinkgoT().TempDir(),
+					ConfigurationMode:           string(mode),
+				}}
+				pm, err := podmanager.NewPodManager(config)
+				Expect(err).NotTo(HaveOccurred())
+				handler, err := cdi.NewHandler(GinkgoT().TempDir())
+				Expect(err).NotTo(HaveOccurred())
+				d := &Driver{config: config, podManager: pm, cdi: handler}
+				const podUID = "consumer-uid"
+				claim := &resourceapi.ResourceClaim{
+					ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "claim-a", UID: "claim-a"},
+					Status: resourceapi.ResourceClaimStatus{
+						Allocation:  &resourceapi.AllocationResult{},
+						ReservedFor: []resourceapi.ResourceClaimConsumerReference{{APIGroup: "scheduling.k8s.io", Resource: "podgroups", UID: podUID}},
+					},
+				}
+				first := claim.DeepCopy()
+				first.UID = "first-claim"
+				first.Status.ReservedFor[0] = resourceapi.ResourceClaimConsumerReference{Resource: "pods", UID: podUID}
+				missing := first.DeepCopy()
+				missing.Name, missing.UID = "missing", "missing"
+				missing.Status.ReservedFor = nil
+				missingUID := first.DeepCopy()
+				missingUID.Name, missingUID.UID = "missing-uid", "missing-uid"
+				missingUID.Status.ReservedFor[0].UID = ""
+				multiple := first.DeepCopy()
+				multiple.Name, multiple.UID = "multiple", "multiple"
+				multiple.Status.ReservedFor = append(multiple.Status.ReservedFor, resourceapi.ResourceClaimConsumerReference{Resource: "pods", UID: "other-pod"})
+				foreign := first.DeepCopy()
+				foreign.Name, foreign.UID = "foreign", "foreign"
+				foreign.Status.ReservedFor[0].UID = "another-pod"
+				Expect(pm.Set(podUID, first.UID, nil, nil)).To(Succeed())
+				Expect(pm.Set(podUID, claim.UID, nil, nil)).To(Succeed())
+				results, err := d.PrepareResourceClaims(context.Background(), []*resourceapi.ResourceClaim{first, claim, missing, missingUID, multiple, foreign})
+				Expect(err).To(HaveOccurred())
+				Expect(results).To(HaveLen(5))
+				for uid, message := range map[k8stypes.UID]string{
+					claim.UID:      "claim default/claim-a requires a Pod consumer",
+					missing.UID:    "claim default/missing/missing has no reservations",
+					missingUID.UID: "claim default/missing-uid/missing-uid Pod reservation is missing a UID",
+					multiple.UID:   "multiple pods found for claim default/multiple/multiple not supported",
+					foreign.UID:    "claims consumer-uid and default/foreign are reserved for different pods",
+				} {
+					result := results[uid]
+					Expect(result.Err).To(MatchError(message))
+					Expect(err).To(MatchError(result.Err))
+				}
+				Expect(results).NotTo(HaveKey(first.UID))
+			},
+			Entry("in MULTUS mode", consts.ConfigurationModeMultus),
+			Entry("in STANDALONE mode", consts.ConfigurationModeStandalone),
+		)
 	})
 
 	Context("prepareResourceClaim guards", func() {
 		It("errors when ReservedFor is empty", func() {
 			d := &Driver{}
 			claim := &resourceapi.ResourceClaim{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "rc", UID: k8stypes.UID("rc-uid")}}
-			res := d.prepareResourceClaim(context.Background(), new(time.Duration), new(int), claim, nil)
+			res, _ := d.prepareResourceClaim(context.Background(), new(int), claim, nil)
 			Expect(res.Err).To(HaveOccurred())
 			Expect(res.Err.Error()).To(ContainSubstring("no pod info found"))
 		})
@@ -141,7 +198,7 @@ var _ = Describe("Driver", func() {
 			d := &Driver{}
 			claim := &resourceapi.ResourceClaim{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "rc", UID: k8stypes.UID("rc-uid")}}
 			claim.Status.ReservedFor = []resourceapi.ResourceClaimConsumerReference{{UID: "a"}, {UID: "b"}}
-			res := d.prepareResourceClaim(context.Background(), new(time.Duration), new(int), claim, nil)
+			res, _ := d.prepareResourceClaim(context.Background(), new(int), claim, nil)
 			Expect(res.Err).To(HaveOccurred())
 			Expect(res.Err.Error()).To(ContainSubstring("multiple pods"))
 		})
@@ -150,7 +207,7 @@ var _ = Describe("Driver", func() {
 			d := &Driver{}
 			claim := &resourceapi.ResourceClaim{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "rc", UID: k8stypes.UID("rc-uid")}}
 			claim.Status.ReservedFor = []resourceapi.ResourceClaimConsumerReference{{UID: k8stypes.UID("pod-uid")}}
-			res := d.prepareResourceClaim(context.Background(), new(time.Duration), new(int), claim, nil)
+			res, _ := d.prepareResourceClaim(context.Background(), new(int), claim, nil)
 			Expect(res.Err).To(HaveOccurred())
 			Expect(res.Err.Error()).To(ContainSubstring("claim not yet allocated"))
 		})
@@ -184,7 +241,7 @@ var _ = Describe("Driver", func() {
 					},
 				},
 			}
-			res := d.prepareResourceClaim(context.Background(), new(time.Duration), new(int), claim, nil)
+			res, _ := d.prepareResourceClaim(context.Background(), new(int), claim, nil)
 			Expect(res.Err).To(HaveOccurred())
 			Expect(res.Err.Error()).To(ContainSubstring("not allowed in claim spec"))
 		})
@@ -218,7 +275,7 @@ var _ = Describe("Driver", func() {
 					},
 				},
 			}
-			res := d.prepareResourceClaim(context.Background(), new(time.Duration), new(int), claim, nil)
+			res, _ := d.prepareResourceClaim(context.Background(), new(int), claim, nil)
 			Expect(res.Err).To(HaveOccurred())
 			Expect(res.Err.Error()).To(ContainSubstring("migration"))
 		})
@@ -265,15 +322,17 @@ var _ = Describe("Driver", func() {
 		})
 
 		It("reuses a matching cached preparation without host or API operations", func() {
-			result := d.prepareResourceClaim(context.Background(), new(time.Duration), new(int), claim, nil)
+			result, _ := d.prepareResourceClaim(context.Background(), new(int), claim, nil)
 			Expect(result.Err).NotTo(HaveOccurred())
 			Expect(result.Devices).To(Equal([]kubeletplugin.Device{devices[0].ToKubeletPluginDevice(nil)}))
 		})
 
 		It("rejects cached preparation after a configuration mode change", func() {
-			Expect(d.prepareResourceClaim(context.Background(), new(time.Duration), new(int), claim, nil).Err).NotTo(HaveOccurred())
+			reused, _ := d.prepareResourceClaim(context.Background(), new(int), claim, nil)
+			Expect(reused.Err).NotTo(HaveOccurred())
 			d.config.Flags.ConfigurationMode = string(consts.ConfigurationModeMultus)
-			Expect(d.prepareResourceClaim(context.Background(), new(time.Duration), new(int), claim, nil).Err).To(MatchError(ContainSubstring("migration")))
+			rejected, _ := d.prepareResourceClaim(context.Background(), new(int), claim, nil)
+			Expect(rejected.Err).To(MatchError(ContainSubstring("migration")))
 			_, found := d.podManager.Get("pod-uid", claim.UID)
 			Expect(found).To(BeTrue(), "a mode change must retain the old record for cleanup")
 		})
@@ -281,7 +340,7 @@ var _ = Describe("Driver", func() {
 		DescribeTable("rejects stale cached preparation while retaining cleanup state", func(change func(*types.PreparedClaimMeta, *types.PreparedDevice)) {
 			change(meta, devices[0])
 			Expect(d.podManager.Set("pod-uid", claim.UID, devices, meta)).To(Succeed())
-			result := d.prepareResourceClaim(context.Background(), new(time.Duration), new(int), claim, nil)
+			result, _ := d.prepareResourceClaim(context.Background(), new(int), claim, nil)
 			Expect(result.Err).To(MatchError(ContainSubstring("migration")))
 			_, found := d.podManager.Get("pod-uid", claim.UID)
 			Expect(found).To(BeTrue())
@@ -331,7 +390,7 @@ var _ = Describe("Driver", func() {
 			Expect(data).To(Equal(originalCDI))
 			_, found := d.podManager.Get("pod-uid", other.UID)
 			Expect(found).To(BeFalse())
-			Expect(d.unprepareResourceClaim(context.Background(), devices[0].ClaimNamespacedName)).To(Succeed())
+			Expect(d.unprepareResourceClaim(context.Background(), devices[0].ClaimNamespacedName, false)).To(Succeed())
 			_, err = os.Stat(globalPath)
 			Expect(os.IsNotExist(err)).To(BeTrue())
 		}, Entry("checkpoint failure cleanup", false), Entry("publication rollback", true))
@@ -341,11 +400,11 @@ var _ = Describe("Driver", func() {
 			Expect(os.Mkdir(globalPath, 0o700)).To(Succeed())
 			busy := filepath.Join(globalPath, "busy")
 			Expect(os.WriteFile(busy, []byte("busy"), 0o600)).To(Succeed())
-			Expect(d.unprepareResourceClaim(context.Background(), devices[0].ClaimNamespacedName)).NotTo(Succeed())
-			_, found := d.podManager.Get("pod-uid", claim.UID)
+			Expect(d.unprepareResourceClaim(context.Background(), devices[0].ClaimNamespacedName, false)).NotTo(Succeed())
+			_, found := d.podManager.GetByClaim(devices[0].ClaimNamespacedName)
 			Expect(found).To(BeTrue())
 			Expect(os.Remove(busy)).To(Succeed())
-			Expect(d.unprepareResourceClaim(context.Background(), devices[0].ClaimNamespacedName)).To(Succeed())
+			Expect(d.unprepareResourceClaim(context.Background(), devices[0].ClaimNamespacedName, false)).To(Succeed())
 			_, found = d.podManager.Get("pod-uid", claim.UID)
 			Expect(found).To(BeFalse())
 		})

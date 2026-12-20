@@ -13,10 +13,10 @@ Check support for directly named claims in your deployed Multus version.
 
 Administrators can select a NAD in a DeviceClass's `VfConfig` or publish
 `netAttachDefName` and optionally `netAttachDefNamespace` as device attributes.
-When both sources select a NAD, they must agree. A claim can request interface
-names and supply its own NAD reference when neither administrator source selects
-one. A claim cannot redirect an administrator-selected NAD. An omitted NAD
-namespace defaults to the claim's namespace.
+When both sources select a NAD, they must agree. Interface names and explicit NAD
+references belong in administrator-owned DeviceClasses; same-driver configuration
+in claims or templates is rejected. In Multus mode, an omitted NAD namespace
+defaults to the claim's namespace; use a protected namespace for trusted networks.
 In MULTUS mode, the driver attaches VFs that carry the Multus identity and have
 a NAD mapping.
 A prepare retry resolves the checkpointed NAD by name, namespace and resource,
@@ -69,7 +69,7 @@ go test -tags=e2e ./test/e2e -ginkgo.focus='Multus automatic attachment.*single 
 
 For multiple VFs, omit `VfConfig.ifName` to use the driver prefix
 (`vfnet1`, `vfnet2`, and so on by default), or provide a different name per
-request. See the [GPU/NIC pairs example](../multus-auto-attach-gpu-nic-pairs/README.md)
+request through separate administrator-owned classes. See the [GPU/NIC pairs example](../multus-auto-attach-gpu-nic-pairs/README.md)
 for a NAD reference supplied by device attributes. See the [Bond CNI example](../multus-auto-attach-bond/README.md)
 for a network that depends on the VFs being attached first. See the
 [per-container example](../multus-auto-attach-per-container/README.md) for two claims

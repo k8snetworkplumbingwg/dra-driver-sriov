@@ -120,7 +120,7 @@ var _ = Describe("PodManager when the checkpoint cannot be written", func() {
 	})
 
 	It("checkpoints cleanup before exposing the devices for teardown", func() {
-		Expect(pm.Set(podUID, claimUID, devices)).To(Succeed())
+		Expect(pm.Set(podUID, claimUID, devices, &meta)).To(Succeed())
 		cm.fail = true
 		got, found, err := pm.BeginClaimCleanup(claimUID)
 		Expect(err).To(HaveOccurred())
@@ -129,6 +129,7 @@ var _ = Describe("PodManager when the checkpoint cannot be written", func() {
 		Expect(pm.ClaimCleanupPending(claimUID)).To(BeFalse())
 		_, found = pm.Get(podUID, claimUID)
 		Expect(found).To(BeTrue())
+		expectProvenance()
 
 		cm.fail = false
 		got, found, err = pm.BeginClaimCleanup(claimUID)
@@ -137,6 +138,22 @@ var _ = Describe("PodManager when the checkpoint cannot be written", func() {
 		Expect(got).To(Equal(devices))
 		_, found = pm.GetDevicesByPodUID(podUID)
 		Expect(found).To(BeFalse())
+		restored, err := newPodManager(cm)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(restored.ClaimCleanupPending(claimUID)).To(BeTrue())
+		saved, found := restored.ClaimProvenance(podUID, claimUID)
+		Expect(found).To(BeTrue())
+		Expect(saved.LegacyCleanupOnly).To(BeTrue())
+		Expect(reload()[podUID]).To(HaveKey(claimUID))
+		cm.fail = true
+		Expect(restored.CompletePreparation(podUID, claimUID, devices, &meta)).NotTo(Succeed())
+		Expect(restored.ClaimCleanupPending(claimUID)).To(BeTrue())
+		cm.fail = false
+		Expect(restored.CompletePreparation(podUID, claimUID, devices, &meta)).To(Succeed())
+		saved, found = restored.ClaimProvenance(podUID, claimUID)
+		Expect(found).To(BeTrue())
+		Expect(saved).To(Equal(meta))
+		Expect(restored.ClaimCleanupPending(claimUID)).To(BeFalse())
 	})
 
 	It("should keep the previous network data when the update fails", func() {

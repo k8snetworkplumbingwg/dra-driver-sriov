@@ -137,10 +137,10 @@ helm upgrade -i dra-driver-sriov \
 #### `MULTUS` mode
 
 - The driver **does not start** the NRI plugin (`NRI plugin disabled due to MULTUS configuration mode`).
-- The driver skips standalone-specific network preparation (no NAD config fetch and no automatic `ifName` generation).
 - Multus performs network attachment and uses DRA-provided device attributes:
   - `k8s.cni.cncf.io/resourceName` must match NAD annotation `k8s.v1.cni.cncf.io/resourceName`
   - `k8s.cni.cncf.io/deviceID` is passed by Multus to the CNI plugin
+- Eligible VFs with a NAD mapping get automatic network selections. See the [automatic attachment example](demo/multus-auto-attach/README.md).
 
 - Limitation: In `MULTUS` mode, the runtime DRA device metadata update path is not active, so KEP-5304 DRA device metadata via CDI-mounted files is not supported in this mode.
 
@@ -215,6 +215,18 @@ update for a new pod is dropped and the driver logs
 networks attached either way. Entries of other DRA drivers on the same claim
 are left alone, and the API server removes this driver's entries when the
 claim is deallocated.
+
+### VF still held by a previous claim
+
+If preparation reports that a VF is still held, use the claim UID and Pod UID
+in the error to check whether the Pod is still using the VF and whether kubelet
+unprepare is failing. Unprepare restores the VF's driver as needed, removes
+the device artifacts, and releases the checkpoint record.
+
+If kubelet lost its `dra_manager_state` checkpoint, cordon and drain the node
+and verify the owning workload has stopped. With kubelet stopped, restore a
+matching kubelet DRA checkpoint from backup, then restart kubelet so it can
+unprepare the claim. Reprovision the node if there is no matching backup.
 
 ## Resource Filtering System
 
@@ -394,15 +406,17 @@ attachment requires an explicit NAD name and namespace. All fields, including
   - Default: Auto-generated for standalone CNI attachments (`vfnet0`, `vfnet1`, etc.)
   - The prefix is configurable through `kubeletPlugin.defaultInterfacePrefix`
   - Fixed names must be unique within the Pod; omit for classes allocating multiple interfaces
-  - Multus controls its own attachment names
+  - Automatic Multus selections honor the class name; otherwise Multus selects the name
 
 - **`netAttachDefName`**: Reference to NetworkAttachmentDefinition resource
   - Defines CNI configuration for the interface
-  - Required for standalone kernel attachment; Multus resolves its own NADs
+  - Required for standalone kernel attachment
+  - Multus automatic attachment uses this reference or administrator device attributes
 
 - **`netAttachDefNamespace`**: Namespace of the NetworkAttachmentDefinition
   - Required with `netAttachDefName` for standalone/NRI attachment
-  - Use an administrator-controlled namespace; there is no pod-namespace fallback
+  - Use an administrator-controlled namespace; standalone has no pod-namespace fallback
+  - Multus defaults an omitted namespace to the Pod namespace
 
 ### Advanced Parameters
 

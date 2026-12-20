@@ -340,7 +340,7 @@ var _ = Describe("VfConfig", func() {
 				Expect(base.NetAttachDefName).To(Equal("net2"))
 			})
 
-			It("should not affect AddVhostMount field", func() {
+			It("preserves an enabled AddVhostMount", func() {
 				base := &VfConfig{
 					Driver:           "vfio-pci",
 					NetAttachDefName: "net1",
@@ -354,12 +354,17 @@ var _ = Describe("VfConfig", func() {
 
 				base.Override(other)
 
-				// AddVhostMount should remain unchanged as it's not in Override logic
 				Expect(base.AddVhostMount).To(BeTrue())
 				Expect(base.Driver).To(Equal("netdevice"))
 			})
 
-			It("should not affect NetAttachDefNamespace field", func() {
+			It("applies AddVhostMount to the default config", func() {
+				base := DefaultVfConfig()
+				base.Override(&VfConfig{AddVhostMount: true})
+				Expect(base.AddVhostMount).To(BeTrue())
+			})
+
+			It("should replace the NAD name and namespace together", func() {
 				base := &VfConfig{
 					Driver:                "vfio-pci",
 					NetAttachDefName:      "net1",
@@ -373,9 +378,10 @@ var _ = Describe("VfConfig", func() {
 
 				base.Override(other)
 
-				// NetAttachDefNamespace should remain unchanged
-				Expect(base.NetAttachDefNamespace).To(Equal("default"))
+				Expect(base.NetAttachDefNamespace).To(Equal("other-namespace"))
 				Expect(base.Driver).To(Equal("netdevice"))
+				base.Override(&VfConfig{NetAttachDefName: "pod-local"})
+				Expect(base.NetAttachDefNamespace).To(BeEmpty())
 			})
 		})
 	})

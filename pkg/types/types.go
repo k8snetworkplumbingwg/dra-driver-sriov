@@ -42,14 +42,13 @@ type NetworkDataChanStruct struct {
 }
 type NetworkDataChanStructList []*NetworkDataChanStruct
 
-// AddDeviceIDToNetConf inserts the allocated PCI address into CNI JSON, rejecting null or non-object input.
+// AddDeviceIDToNetConf adds the deviceID (PCI address) to the netconf
 func AddDeviceIDToNetConf(originalConfig, deviceID string) (string, error) {
 	// Unmarshal the existing configuration into a raw map
 	var rawConfig map[string]interface{}
 	if err := json.Unmarshal([]byte(originalConfig), &rawConfig); err != nil {
 		return "", fmt.Errorf("failed to unmarshal existing config: %w", err)
 	}
-
 	if rawConfig == nil {
 		return "", fmt.Errorf("network configuration must be a JSON object")
 	}
@@ -71,6 +70,28 @@ type OpaqueDeviceConfig struct {
 	Config   runtime.Object
 }
 
+// MultusNetwork is the administrator-selected NAD, checkpointed across kubelet
+// prepare retries. Like Multus on CNI DEL, a retry resolves the NAD by this
+// identity instead of tracking the object's UID.
+type MultusNetwork struct {
+	Name      string
+	Namespace string
+}
+
+// DevicePreparation holds the allocation and resolved network inputs for a VF before binding.
+type DevicePreparation struct {
+	Result                resourceapi.DeviceRequestAllocationResult
+	Device                resourceapi.Device
+	Config                *configapi.VfConfig
+	PCIAddress            string
+	NetAttachDefName      string
+	NetAttachDefRawConfig string
+	IfName                string
+	MultusNetwork         *MultusNetwork
+	MultusResourceName    string
+	MultusDeviceID        string
+}
+
 type PreparedDevice struct {
 	Device              drapbv1.Device
 	ClaimNamespacedName kubeletplugin.NamespacedObject
@@ -88,7 +109,8 @@ type PreparedDevice struct {
 	NetAttachDefConfig string
 	OriginalDriver     string // Store original driver for restoration during unprepare
 	// ShareID is nil for an unshared device; omitempty keeps old checkpoints verifiable.
-	ShareID *string `json:",omitempty"`
+	ShareID       *string        `json:",omitempty"`
+	MultusNetwork *MultusNetwork `json:",omitempty"`
 }
 
 // AllocatedDeviceStatus returns the device's entry for ResourceClaim.status.devices.
@@ -107,11 +129,6 @@ func (p *PreparedDevice) AllocatedDeviceStatus() (resourceapi.AllocatedDeviceSta
 	}
 	status.Data = &runtime.RawExtension{Raw: raw}
 	return status, nil
-}
-
-// IsVFIOWithoutCNI reports explicit vfio-pci configuration without saved CNI configuration.
-func (p *PreparedDevice) IsVFIOWithoutCNI() bool {
-	return p.NetAttachDefConfig == "" && p.Config != nil && p.Config.Driver == "vfio-pci"
 }
 
 func (p *PreparedDevice) ToKubeletPluginDevice(networkData *resourceapi.NetworkDeviceData) kubeletplugin.Device {
@@ -163,12 +180,11 @@ type PreparedClaimProvenanceByClaim map[k8stypes.UID]PreparedClaimMeta
 type PreparedClaimProvenanceByPodUID map[k8stypes.UID]PreparedClaimProvenanceByClaim
 
 type CheckpointV1 struct {
-	PreparedClaimsByPodUID PreparedClaimsByPodUID `json:"preparedClaimsByPodUID,omitempty"`
-	// Omitted after all claims are cleaned up, allowing the previous driver to verify the empty checkpoint.
+	PreparedClaimsByPodUID  PreparedClaimsByPodUID          `json:"preparedClaimsByPodUID,omitempty"`
+	ClaimsPendingCleanup    map[k8stypes.UID]bool           `json:"claimsPendingCleanup,omitempty"`
 	PreparedClaimProvenance PreparedClaimProvenanceByPodUID `json:"preparedClaimProvenance,omitempty"`
 }
 
-// NewCheckpoint initializes the checkpoint envelope with empty device and provenance maps.
 func NewCheckpoint() *Checkpoint {
 	pc := &Checkpoint{
 		Checksum: 0,
@@ -205,4 +221,9 @@ func (cp *Checkpoint) VerifyChecksum() error {
 		return err
 	}
 	return ck.Verify(out)
+}
+
+// IsVFIOWithoutCNI reports explicit vfio-pci configuration without saved CNI configuration.
+func (p *PreparedDevice) IsVFIOWithoutCNI() bool {
+	return p.NetAttachDefConfig == "" && p.Config != nil && p.Config.Driver == "vfio-pci"
 }

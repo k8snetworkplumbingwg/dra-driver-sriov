@@ -1,7 +1,8 @@
 # Automatic Multus attachment with Bond CNI
 
-The Deployment requests two SR-IOV VFs. The claim template assigns `net1` to
-the primary request and `net2` to the backup request. The Pod template selects
+The Deployment requests two SR-IOV VFs. Administrator-owned DeviceClasses assign
+`net1` to the primary request and `net2` to the backup request. The claim template
+selects those classes without supplying configuration. The Pod template selects
 `bonded@bond0` so Bond CNI uses those two VF interfaces as members of `bond0`.
 
 Use the [automatic attachment setup](../multus-auto-attach/README.md) and
@@ -16,6 +17,12 @@ kubectl -n dra-multus-bond rollout status deployment/bond-workload
 kubectl -n dra-multus-bond exec deploy/bond-workload -- cat /sys/class/net/bond0/bonding/slaves
 kubectl delete -f demo/multus-auto-attach-bond/bond.yaml
 ```
+
+For an existing installation, suspend replica-restoring automation and scale
+`bond-workload` to zero. Wait for its Pods and generated claims to finish cleanup,
+then delete the old `bond-vfs` ResourceClaimTemplate before applying this bundle.
+Its immutable requests now select the two administrator-owned classes. Remove the
+old `auto-attach-bond` DeviceClass only after no workload references it.
 
 The JSON equivalent of `bonded@bond0` is
 `[{"name":"bonded","interface":"bond0"}]`. To let Multus pick the bond interface
