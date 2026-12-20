@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -15,7 +16,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	k8stypes "k8s.io/apimachinery/pkg/types"
-	"k8s.io/apimachinery/pkg/util/sets"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 	"k8s.io/utils/ptr"
 	crclient "sigs.k8s.io/controller-runtime/pkg/client"
@@ -23,7 +23,7 @@ import (
 
 	netattdefv1 "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
 
-	configapi "github.com/k8snetworkplumbingwg/dra-driver-sriov/pkg/api/virtualfunction/v1alpha1"
+	vfapi "github.com/k8snetworkplumbingwg/dra-driver-sriov/pkg/api/virtualfunction/v1alpha1"
 	"github.com/k8snetworkplumbingwg/dra-driver-sriov/pkg/cdi"
 	"github.com/k8snetworkplumbingwg/dra-driver-sriov/pkg/consts"
 	"github.com/k8snetworkplumbingwg/dra-driver-sriov/pkg/flags"
@@ -31,6 +31,14 @@ import (
 	mock_host "github.com/k8snetworkplumbingwg/dra-driver-sriov/pkg/host/mock"
 	drasriovtypes "github.com/k8snetworkplumbingwg/dra-driver-sriov/pkg/types"
 )
+
+// mustResolveClaim completes a state-test fixture and resolves its trusted configuration.
+func mustResolveClaim(claim *resourceapi.ResourceClaim, mode string) *ResolvedClaimConfiguration {
+	addTestRequests(claim)
+	resolved, err := ResolveClaimConfiguration(claim, mode)
+	Expect(err).NotTo(HaveOccurred())
+	return resolved
+}
 
 func newTestManagerWithK8sClient(objects ...crclient.Object) *Manager {
 	scheme := runtime.NewScheme()
@@ -50,12 +58,8 @@ func newTestManagerWithK8sClient(objects ...crclient.Object) *Manager {
 }
 
 // applyTestDeviceConfig runs the plan and apply steps for tests of one VF.
-func applyTestDeviceConfig(ctx context.Context, manager *Manager, ifNameIndex *int, claim *resourceapi.ResourceClaim, config *configapi.VfConfig, result *resourceapi.DeviceRequestAllocationResult) (*drasriovtypes.PreparedDevice, error) {
-	plan, err := manager.planDevicePreparation(ctx, claim.Namespace, config, *result, manager.allocatable)
-	if err != nil {
-		return nil, err
-	}
-	return manager.applyConfigOnDevice(ctx, ifNameIndex, claim, plan, true)
+func applyTestDeviceConfig(ctx context.Context, manager *Manager, ifNameIndex *int, claim *resourceapi.ResourceClaim, config *vfapi.VfConfig, result *resourceapi.DeviceRequestAllocationResult) (*drasriovtypes.PreparedDevice, error) {
+	return manager.applyTestConfig(ctx, ifNameIndex, claim, config, result)
 }
 
 var _ = Describe("Manager", Serial, func() {
@@ -125,25 +129,25 @@ var _ = Describe("Manager", Serial, func() {
 
 	Context("normalizeConfigurationMode", func() {
 		It("defaults empty mode to STANDALONE", func() {
-			mode, err := normalizeConfigurationMode("")
+			mode, err := NormalizeConfigurationMode("")
 			Expect(err).NotTo(HaveOccurred())
 			Expect(mode).To(Equal(string(consts.ConfigurationModeStandalone)))
 		})
 
 		It("rejects unsupported modes", func() {
-			_, err := normalizeConfigurationMode("UNKNOWN")
+			_, err := NormalizeConfigurationMode("UNKNOWN")
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("unsupported configuration mode"))
 		})
 
 		It("accepts explicit STANDALONE mode", func() {
-			mode, err := normalizeConfigurationMode(string(consts.ConfigurationModeStandalone))
+			mode, err := NormalizeConfigurationMode(string(consts.ConfigurationModeStandalone))
 			Expect(err).NotTo(HaveOccurred())
 			Expect(mode).To(Equal(string(consts.ConfigurationModeStandalone)))
 		})
 
 		It("accepts explicit MULTUS mode", func() {
-			mode, err := normalizeConfigurationMode(string(consts.ConfigurationModeMultus))
+			mode, err := NormalizeConfigurationMode(string(consts.ConfigurationModeMultus))
 			Expect(err).NotTo(HaveOccurred())
 			Expect(mode).To(Equal(string(consts.ConfigurationModeMultus)))
 		})
@@ -183,7 +187,7 @@ var _ = Describe("Manager", Serial, func() {
 				&drasriovtypes.PreparedDevice{
 					PciAddress:     "0000:01:00.1",
 					OriginalDriver: "ixgbevf",
-					Config: &configapi.VfConfig{
+					Config: &vfapi.VfConfig{
 						Driver: "vfio-pci",
 					},
 				},
@@ -197,12 +201,17 @@ var _ = Describe("Manager", Serial, func() {
 		})
 
 		It("restores the remaining drivers and returns the error when a restore fails", func() {
-			config := &configapi.VfConfig{Driver: "vfio-pci"}
 			preparedDevices := drasriovtypes.PreparedDevices{
-				{PciAddress: "0000:01:00.1", OriginalDriver: "ixgbevf", Config: config},
-				{PciAddress: "0000:01:00.2", OriginalDriver: "ixgbevf", Config: config},
+				&drasriovtypes.PreparedDevice{
+					PciAddress:     "0000:01:00.1",
+					OriginalDriver: "ixgbevf",
+					Config: &vfapi.VfConfig{
+						Driver: "vfio-pci",
+					},
+				},
 			}
 
+			preparedDevices = append(preparedDevices, &drasriovtypes.PreparedDevice{PciAddress: "0000:01:00.2", OriginalDriver: "ixgbevf", Config: &vfapi.VfConfig{Driver: "vfio-pci"}})
 			restoreErr := fmt.Errorf("restore failed")
 			gomock.InOrder(
 				mockHost.EXPECT().RestoreDeviceDriver("0000:01:00.1", "ixgbevf").Return(restoreErr),
@@ -220,7 +229,7 @@ var _ = Describe("Manager", Serial, func() {
 				&drasriovtypes.PreparedDevice{
 					PciAddress:     "0000:01:00.1",
 					OriginalDriver: "ixgbevf",
-					Config:         &configapi.VfConfig{},
+					Config:         &vfapi.VfConfig{},
 				},
 			}
 
@@ -240,7 +249,7 @@ var _ = Describe("Manager", Serial, func() {
 				&drasriovtypes.PreparedDevice{
 					PciAddress:     "0000:01:00.3",
 					OriginalDriver: "ixgbevf",
-					Config:         &configapi.VfConfig{},
+					Config:         &vfapi.VfConfig{},
 				},
 			}
 
@@ -260,7 +269,7 @@ var _ = Describe("Manager", Serial, func() {
 					PciAddress:     "0000:01:00.1",
 					OriginalDriver: "",
 					PodUID:         "pod-uid-123",
-					Config:         &configapi.VfConfig{},
+					Config:         &vfapi.VfConfig{},
 				},
 			}
 
@@ -365,9 +374,11 @@ var _ = Describe("Manager", Serial, func() {
 			}
 
 			ifNameIndex := 0
-			_, err = m.PrepareDevicesForClaim(context.Background(), &ifNameIndex, claim)
+			_, err = ResolveClaimConfiguration(claim, string(consts.ConfigurationModeStandalone))
 			Expect(err).To(HaveOccurred())
-			Expect(err.Error()).To(ContainSubstring("error creating map of opaque device config"))
+			_, err = m.PrepareDevicesForClaim(context.Background(), &ifNameIndex, claim, nil)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("resolved claim configuration is required"))
 		})
 
 		It("should return standalone net-attach-def lookup errors from PrepareDevicesForClaim", func() {
@@ -415,7 +426,7 @@ var _ = Describe("Manager", Serial, func() {
 										Opaque: &resourceapi.OpaqueDeviceConfiguration{
 											Driver: consts.DriverName,
 											Parameters: runtime.RawExtension{
-												Raw: []byte(`{"apiVersion":"sriovnetwork.k8snetworkplumbingwg.io/v1alpha1","kind":"VfConfig","netAttachDefName":"missing-net"}`),
+												Raw: []byte(`{"apiVersion":"sriovnetwork.k8snetworkplumbingwg.io/v1alpha1","kind":"VfConfig","netAttachDefName":"missing-net","netAttachDefNamespace":"test-ns"}`),
 											},
 										},
 									},
@@ -430,9 +441,9 @@ var _ = Describe("Manager", Serial, func() {
 			}
 
 			ifNameIndex := 0
-			_, err = m.PrepareDevicesForClaim(context.Background(), &ifNameIndex, claim)
+			resolved := mustResolveClaim(claim, string(consts.ConfigurationModeStandalone))
+			_, err = m.PrepareDevicesForClaim(context.Background(), &ifNameIndex, claim, resolved)
 			Expect(err).To(HaveOccurred())
-			Expect(err.Error()).To(ContainSubstring("error applying config on device"))
 			Expect(err.Error()).To(ContainSubstring("error getting net attach def raw config"))
 		})
 
@@ -461,7 +472,8 @@ var _ = Describe("Manager", Serial, func() {
 			}
 
 			ifNameIndex := 0
-			_, err = m.PrepareDevicesForClaim(context.Background(), &ifNameIndex, claim)
+			resolved := mustResolveClaim(claim, string(consts.ConfigurationModeMultus))
+			_, err = m.PrepareDevicesForClaim(context.Background(), &ifNameIndex, claim, resolved)
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("no prepared devices found for claim"))
 		})
@@ -494,7 +506,7 @@ var _ = Describe("Manager", Serial, func() {
 				claim.Status.Allocation.Devices.Results = append(claim.Status.Allocation.Devices.Results,
 					resourceapi.DeviceRequestAllocationResult{Driver: consts.DriverName, Pool: "pool", Device: name, Request: name})
 			}
-			config := configapi.DefaultVfConfig()
+			config := vfapi.DefaultVfConfig()
 			config.Driver = "vfio-pci"
 			raw, err := json.Marshal(config)
 			Expect(err).NotTo(HaveOccurred())
@@ -506,12 +518,25 @@ var _ = Describe("Manager", Serial, func() {
 				}},
 			}}
 
+			if consts.IsStandaloneMode(string(mode)) {
+				claim.Status.Allocation.Devices.Config = nil
+				for i, result := range claim.Status.Allocation.Devices.Results {
+					cfg := config.DeepCopy()
+					cfg.NetAttachDefName, cfg.NetAttachDefNamespace = network, namespace
+					if i == 1 {
+						cfg.NetAttachDefName = "missing-rail"
+					}
+					raw, err := json.Marshal(cfg)
+					Expect(err).NotTo(HaveOccurred())
+					claim.Status.Allocation.Devices.Config = append(claim.Status.Allocation.Devices.Config, resourceapi.DeviceAllocationConfiguration{Source: resourceapi.AllocationConfigSourceClass, Requests: []string{result.Request}, DeviceConfiguration: resourceapi.DeviceConfiguration{Opaque: &resourceapi.OpaqueDeviceConfiguration{Driver: consts.DriverName, Parameters: runtime.RawExtension{Raw: raw}}}})
+				}
+			}
 			var binds []string
-			mockHost.EXPECT().BindDeviceDriver(gomock.Any(), gomock.Any()).DoAndReturn(func(pci string, _ *configapi.VfConfig) (string, error) {
+			mockHost.EXPECT().BindDeviceDriver(gomock.Any(), gomock.Any()).DoAndReturn(func(pci string, _ *vfapi.VfConfig) (string, error) {
 				binds = append(binds, pci)
 				return "iavf", nil
 			}).AnyTimes()
-			_, err = m.PrepareDevicesForClaim(ctx, new(int), claim)
+			_, err = m.PrepareDevicesForClaim(ctx, new(int), claim, mustResolveClaim(claim, m.configurationMode))
 			Expect(err).To(MatchError(ContainSubstring("missing-rail")))
 			Expect(binds).To(BeEmpty(), "a later NAD failure must occur before the first bind")
 		},
@@ -580,7 +605,8 @@ var _ = Describe("Manager", Serial, func() {
 			}
 
 			ifNameIndex := 0
-			_, err = m.PrepareDevicesForClaim(context.Background(), &ifNameIndex, claim)
+			resolved := mustResolveClaim(claim, string(consts.ConfigurationModeMultus))
+			_, err = m.PrepareDevicesForClaim(context.Background(), &ifNameIndex, claim, resolved)
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("unable to create device-info files for claim"))
 			Expect(err.Error()).To(ContainSubstring("rollback failed"))
@@ -633,7 +659,8 @@ var _ = Describe("Manager", Serial, func() {
 			}
 
 			ifNameIndex := 0
-			_, err = m.PrepareDevicesForClaim(context.Background(), &ifNameIndex, claim)
+			resolved := mustResolveClaim(claim, string(consts.ConfigurationModeMultus))
+			_, err = m.PrepareDevicesForClaim(context.Background(), &ifNameIndex, claim, resolved)
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("unable to create device-info files for claim"))
 			Expect(err.Error()).To(ContainSubstring("cleanup after device-info sync failure failed"))
@@ -701,7 +728,8 @@ var _ = Describe("Manager", Serial, func() {
 			mockHost.EXPECT().BindDeviceDriver("0000:01:00.1", gomock.Any()).Return("", nil)
 
 			ifNameIndex := 0
-			prepared, err := m.PrepareDevicesForClaim(context.Background(), &ifNameIndex, claim)
+			resolved := mustResolveClaim(claim, string(consts.ConfigurationModeMultus))
+			prepared, err := m.PrepareDevicesForClaim(context.Background(), &ifNameIndex, claim, resolved)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(prepared).To(HaveLen(1))
 			Expect(prepared[0].NetAttachDefConfig).To(BeEmpty())
@@ -715,7 +743,7 @@ var _ = Describe("Manager", Serial, func() {
 				allocatable: drasriovtypes.AllocatableDevices{},
 			}
 
-			vfConfig := &configapi.VfConfig{
+			vfConfig := &vfapi.VfConfig{
 				NetAttachDefName: "test-net",
 			}
 
@@ -735,12 +763,12 @@ var _ = Describe("Manager", Serial, func() {
 				},
 			}
 
-			resultsConfig := map[string]*configapi.VfConfig{
+			resolved := testResolvedFromRequestConfigs(claim, map[string]*vfapi.VfConfig{
 				"req1": vfConfig,
-			}
+			}, string(consts.ConfigurationModeMultus))
 
 			ifNameIndex := 0
-			devices, err := m.prepareDevices(context.Background(), &ifNameIndex, claim, resultsConfig, m.allocatable, nil)
+			devices, err := m.prepareDevices(context.Background(), &ifNameIndex, claim, resolved, nil)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(devices).To(HaveLen(0))
 		})
@@ -789,14 +817,12 @@ var _ = Describe("Manager", Serial, func() {
 				},
 			}
 
-			resultsConfig := map[string]*configapi.VfConfig{
-				// Missing req1
-			}
+			resolved := testResolvedFromRequestConfigs(claim, map[string]*vfapi.VfConfig{}, string(consts.ConfigurationModeMultus))
 
 			mockHost.EXPECT().BindDeviceDriver("0000:01:00.1", gomock.Any()).Return("", nil)
 
 			ifNameIndex := 0
-			prepared, err := m.prepareDevices(context.Background(), &ifNameIndex, claim, resultsConfig, m.allocatable, nil)
+			prepared, err := m.prepareDevices(context.Background(), &ifNameIndex, claim, resolved, nil)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(prepared).To(HaveLen(1))
 			Expect(prepared[0].IfName).To(Equal(""))
@@ -809,7 +835,7 @@ var _ = Describe("Manager", Serial, func() {
 				},
 			}
 
-			vfConfig := &configapi.VfConfig{
+			vfConfig := &vfapi.VfConfig{
 				NetAttachDefName: "test-net",
 			}
 
@@ -838,14 +864,14 @@ var _ = Describe("Manager", Serial, func() {
 				},
 			}
 
-			resultsConfig := map[string]*configapi.VfConfig{
+			resolved := testResolvedFromRequestConfigs(claim, map[string]*vfapi.VfConfig{
 				"req1": vfConfig,
-			}
+			}, string(consts.ConfigurationModeMultus))
 
 			ifNameIndex := 0
-			_, err := m.prepareDevices(context.Background(), &ifNameIndex, claim, resultsConfig, m.allocatable, nil)
+			_, err := m.prepareDevices(context.Background(), &ifNameIndex, claim, resolved, nil)
 			Expect(err).To(HaveOccurred())
-			Expect(err.Error()).To(ContainSubstring("error applying config on device"))
+			Expect(err.Error()).To(ContainSubstring("device device1 not found"))
 		})
 
 		It("should successfully prepare devices and populate claim status", func() {
@@ -876,8 +902,9 @@ var _ = Describe("Manager", Serial, func() {
 				},
 			}
 
-			vfConfig := &configapi.VfConfig{
-				NetAttachDefName: "test-net",
+			vfConfig := &vfapi.VfConfig{
+				NetAttachDefName:      "test-net",
+				NetAttachDefNamespace: "test-ns",
 			}
 
 			claim := &resourceapi.ResourceClaim{
@@ -905,14 +932,14 @@ var _ = Describe("Manager", Serial, func() {
 				},
 			}
 
-			resultsConfig := map[string]*configapi.VfConfig{
+			resolved := testResolvedFromRequestConfigs(claim, map[string]*vfapi.VfConfig{
 				"req1": vfConfig,
-			}
+			}, string(consts.ConfigurationModeStandalone))
 
 			mockHost.EXPECT().BindDeviceDriver("0000:01:00.1", vfConfig).Return("", nil)
 
 			ifNameIndex := 0
-			devices, err := m.prepareDevices(context.Background(), &ifNameIndex, claim, resultsConfig, m.allocatable, nil)
+			devices, err := m.prepareDevices(context.Background(), &ifNameIndex, claim, resolved, nil)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(devices).To(HaveLen(1))
 
@@ -941,7 +968,7 @@ var _ = Describe("Manager", Serial, func() {
 				allocatable: drasriovtypes.AllocatableDevices{},
 			}
 
-			config := &configapi.VfConfig{
+			config := &vfapi.VfConfig{
 				NetAttachDefName: "test-net",
 			}
 
@@ -957,7 +984,7 @@ var _ = Describe("Manager", Serial, func() {
 			}
 
 			ifNameIndex := 0
-			_, err := applyTestDeviceConfig(context.Background(), m, &ifNameIndex, claim, config, result)
+			_, err := m.applyTestConfig(context.Background(), &ifNameIndex, claim, config, result)
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("device nonexistent not found"))
 		})
@@ -986,7 +1013,7 @@ var _ = Describe("Manager", Serial, func() {
 				},
 			}
 
-			config := &configapi.VfConfig{
+			config := &vfapi.VfConfig{
 				NetAttachDefName:      "test-net",
 				NetAttachDefNamespace: "custom-ns",
 			}
@@ -1013,7 +1040,7 @@ var _ = Describe("Manager", Serial, func() {
 			mockHost.EXPECT().BindDeviceDriver("0000:01:00.1", config).Return("", nil)
 
 			ifNameIndex := 0
-			preparedDevice, err := applyTestDeviceConfig(context.Background(), m, &ifNameIndex, claim, config, result)
+			preparedDevice, err := m.applyTestConfig(context.Background(), &ifNameIndex, claim, config, result)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(preparedDevice).NotTo(BeNil())
 			Expect(preparedDevice.PciAddress).To(Equal("0000:01:00.1"))
@@ -1034,7 +1061,7 @@ var _ = Describe("Manager", Serial, func() {
 					configurationMode: string(consts.ConfigurationModeMultus),
 					iommuAvailable:    iommuAvailable,
 				}
-				config := &configapi.VfConfig{
+				config := &vfapi.VfConfig{
 					Driver: "vfio-pci",
 				}
 				claim := &resourceapi.ResourceClaim{
@@ -1065,7 +1092,7 @@ var _ = Describe("Manager", Serial, func() {
 				}
 
 				ifNameIndex := 0
-				preparedDevice, err := applyTestDeviceConfig(context.Background(), m, &ifNameIndex, claim, config, result)
+				preparedDevice, err := m.applyTestConfig(context.Background(), &ifNameIndex, claim, config, result)
 				Expect(err).NotTo(HaveOccurred())
 				Expect(preparedDevice).NotTo(BeNil())
 
@@ -1107,7 +1134,7 @@ var _ = Describe("Manager", Serial, func() {
 				configurationMode: string(consts.ConfigurationModeMultus),
 				iommuAvailable:    true,
 			}
-			config := &configapi.VfConfig{
+			config := &vfapi.VfConfig{
 				Driver: "vfio-pci",
 			}
 			claim := &resourceapi.ResourceClaim{
@@ -1134,7 +1161,7 @@ var _ = Describe("Manager", Serial, func() {
 			mockHost.EXPECT().RestoreDeviceDriver("0000:01:00.1", "ixgbevf").Return(nil)
 
 			ifNameIndex := 0
-			_, err := applyTestDeviceConfig(context.Background(), m, &ifNameIndex, claim, config, result)
+			_, err := m.applyTestConfig(context.Background(), &ifNameIndex, claim, config, result)
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("error getting VFIO cdev"))
 		})
@@ -1151,7 +1178,7 @@ var _ = Describe("Manager", Serial, func() {
 				},
 				configurationMode: string(consts.ConfigurationModeMultus),
 			}
-			config := &configapi.VfConfig{
+			config := &vfapi.VfConfig{
 				Driver: "vfio-pci",
 			}
 			claim := &resourceapi.ResourceClaim{
@@ -1177,7 +1204,7 @@ var _ = Describe("Manager", Serial, func() {
 			mockHost.EXPECT().RestoreDeviceDriver("0000:01:00.1", "ixgbevf").Return(nil)
 
 			ifNameIndex := 0
-			_, err := applyTestDeviceConfig(context.Background(), m, &ifNameIndex, claim, config, result)
+			_, err := m.applyTestConfig(context.Background(), &ifNameIndex, claim, config, result)
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("error getting VFIO device file"))
 		})
@@ -1572,6 +1599,41 @@ var _ = Describe("Manager", Serial, func() {
 		})
 	})
 
+	It("plans automatic names around saved and future fixed names without changing trusted configs", func() {
+		nad := &netattdefv1.NetworkAttachmentDefinition{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "admin", Name: "blue-net"},
+			Spec:       netattdefv1.NetworkAttachmentDefinitionSpec{Config: `{"cniVersion":"1.0.0","type":"sriov","name":"blue-net"}`},
+		}
+		m := newTestManagerWithK8sClient(nad)
+		m.configurationMode = string(consts.ConfigurationModeStandalone)
+		m.defaultInterfacePrefix = "vfnet"
+		m.allocatable = drasriovtypes.AllocatableDevices{}
+		claim := &resourceapi.ResourceClaim{ObjectMeta: metav1.ObjectMeta{UID: "new-claim"}, Status: resourceapi.ResourceClaimStatus{
+			Allocation: &resourceapi.AllocationResult{Devices: resourceapi.DeviceAllocationResult{Results: []resourceapi.DeviceRequestAllocationResult{
+				{Request: "vf", Driver: consts.DriverName, Pool: "node-a", Device: "dev1"},
+				{Request: "vf", Driver: consts.DriverName, Pool: "node-a", Device: "dev2"},
+			}}},
+		}}
+		for i, result := range claim.Status.Allocation.Devices.Results {
+			m.allocatable[result.Device] = resourceapi.Device{Attributes: map[resourceapi.QualifiedName]resourceapi.DeviceAttribute{
+				consts.AttributePciAddress: {StringValue: ptr.To(fmt.Sprintf("0000:01:00.%d", i+1))},
+			}}
+		}
+		cfg := &vfapi.VfConfig{NetAttachDefName: "blue-net", NetAttachDefNamespace: "admin"}
+		resolved := testResolvedFromRequestConfigs(claim, map[string]*vfapi.VfConfig{"vf": cfg}, m.configurationMode)
+		resolved.ExistingIfNames = map[string]k8stypes.UID{"vfnet0": "future-fixed", "vfnet2": "saved-claim"}
+		index := 0
+		inputs, err := m.preflightDevices(context.Background(), &index, claim, resolved)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(inputs[0].IfName).To(Equal("vfnet1"))
+		Expect(inputs[1].IfName).To(Equal("vfnet3"))
+		Expect(index).To(Equal(4))
+		Expect(cfg.IfName).To(BeEmpty())
+		for _, entry := range resolved.ByKey {
+			Expect(entry.Config.IfName).To(BeEmpty())
+		}
+	})
+
 	Context("MULTUS/STANDALONE behavior", func() {
 		It("skips ifName generation and NetAttachDef fetch in MULTUS", func() {
 			tmp, err := os.MkdirTemp("", "cdi-root")
@@ -1600,12 +1662,12 @@ var _ = Describe("Manager", Serial, func() {
 					ReservedFor: []resourceapi.ResourceClaimConsumerReference{{UID: k8stypes.UID("poduid-1")}},
 				},
 			}
-			cfg := &configapi.VfConfig{NetAttachDefName: "nad1"} // should be ignored in MULTUS
+			cfg := &vfapi.VfConfig{NetAttachDefName: "nad1"} // should be ignored in MULTUS
 			ifIndex := 0
 			res := &resourceapi.DeviceRequestAllocationResult{Device: "devA", Pool: "pool1", Request: "req1"}
 			mockHost.EXPECT().BindDeviceDriver("0000:00:00.1", cfg).Return("", nil)
 
-			pd, err := applyTestDeviceConfig(context.Background(), s, &ifIndex, claim, cfg, res)
+			pd, err := s.applyTestConfig(context.Background(), &ifIndex, claim, cfg, res)
 			Expect(err).ToNot(HaveOccurred())
 			Expect(pd).ToNot(BeNil())
 			// ifName should remain empty and index unchanged
@@ -1615,7 +1677,7 @@ var _ = Describe("Manager", Serial, func() {
 			Expect(pd.NetAttachDefConfig).To(BeEmpty())
 		})
 
-		DescribeTable("sets the effective NAD in the STANDALONE configuration and CDI environment", func(configuredName, deviceNamespace, want, wantNamespace string) {
+		DescribeTable("uses explicit administrator NAD references and rejects attribute-only fallback in STANDALONE", func(configuredName, deviceNamespace, want, wantNamespace string) {
 			tmp, err := os.MkdirTemp("", "cdi-root")
 			Expect(err).ToNot(HaveOccurred())
 			defer os.RemoveAll(tmp)
@@ -1648,7 +1710,12 @@ var _ = Describe("Manager", Serial, func() {
 					ReservedFor: []resourceapi.ResourceClaimConsumerReference{{UID: k8stypes.UID("poduid-1")}},
 				},
 			}
-			cfg := &configapi.VfConfig{NetAttachDefName: configuredName, NetAttachDefNamespace: "fabric"}
+			cfg := &vfapi.VfConfig{NetAttachDefName: configuredName, NetAttachDefNamespace: "fabric"}
+			if configuredName == "" {
+				_, err := applyTestDeviceConfig(context.Background(), s, new(int), claim, cfg, &resourceapi.DeviceRequestAllocationResult{Device: "devA", Pool: "pool1", Request: "req1"})
+				Expect(err).To(MatchError(ContainSubstring("requires netAttachDefName")))
+				return
+			}
 			ifIndex := 0
 			res := &resourceapi.DeviceRequestAllocationResult{Device: "devA", Pool: "pool1", Request: "req1"}
 			mockHost.EXPECT().BindDeviceDriver("0000:00:00.1", cfg).Return("", nil)
@@ -1673,7 +1740,7 @@ var _ = Describe("Multus network mappings", func() {
 	const pci = "0000:01:02.1"
 	var m *Manager
 	var vf resourceapi.Device
-	var cfg *configapi.VfConfig
+	var cfg *vfapi.VfConfig
 	BeforeEach(func() {
 		scheme := runtime.NewScheme()
 		Expect(netattdefv1.AddToScheme(scheme)).To(Succeed())
@@ -1683,7 +1750,7 @@ var _ = Describe("Multus network mappings", func() {
 			consts.AttributeNetAttachDefName:      {StringValue: ptr.To("rail")},
 			consts.AttributeNetAttachDefNamespace: {StringValue: ptr.To("fabric")},
 		}}
-		cfg = configapi.DefaultVfConfig()
+		cfg = vfapi.DefaultVfConfig()
 		cfg.Driver = "default"
 	})
 	It("resolves the NAD from the class configuration or the device attributes", func(ctx SpecContext) {
@@ -1772,7 +1839,7 @@ var _ = Describe("Multus network mappings", func() {
 			delete(vf.Attributes, consts.AttributeNetAttachDefName)
 			delete(vf.Attributes, consts.AttributeNetAttachDefNamespace)
 		}
-		cfg = &configapi.VfConfig{Driver: "vfio-pci"}
+		cfg = &vfapi.VfConfig{Driver: "vfio-pci"}
 		if configuredNAD != "" {
 			cfg.NetAttachDefName = configuredNAD
 			cfg.NetAttachDefNamespace = "fabric"
@@ -1807,88 +1874,16 @@ var _ = Describe("Multus network mappings", func() {
 		Entry("from explicit configuration", false, "rail", "rail"),
 		Entry("without a NAD mapping", false, "", ""),
 	)
-	It("merges class and claim network configuration and blocks claim redirects", func() {
-		params := func(source resourceapi.AllocationConfigSource, requests []string, cfg *configapi.VfConfig) resourceapi.DeviceAllocationConfiguration {
-			raw, err := json.Marshal(cfg)
-			Expect(err).NotTo(HaveOccurred())
-			return resourceapi.DeviceAllocationConfiguration{Source: source, Requests: requests, DeviceConfiguration: resourceapi.DeviceConfiguration{Opaque: &resourceapi.OpaqueDeviceConfiguration{Driver: consts.DriverName, Parameters: runtime.RawExtension{Raw: raw}}}}
+	It("rejects matching claim NAD configuration as well as redirects", func() {
+		for _, namespace := range []string{"fabric", "untrusted"} {
+			raw := []byte(fmt.Sprintf(`{"apiVersion":"%s/v1alpha1","kind":"VfConfig","netAttachDefName":"rail","netAttachDefNamespace":%q}`, consts.DriverName, namespace))
+			configs := []resourceapi.DeviceAllocationConfiguration{{Source: resourceapi.AllocationConfigSourceClaim,
+				DeviceConfiguration: resourceapi.DeviceConfiguration{Opaque: &resourceapi.OpaqueDeviceConfiguration{Driver: consts.DriverName, Parameters: runtime.RawExtension{Raw: raw}}}}}
+			_, err := collectAllocatedClassVFConfigs(configs, nil, string(consts.ConfigurationModeMultus))
+			Expect(err).To(MatchError(ContainSubstring("FromClaim is not allowed")))
 		}
-		class := configapi.DefaultVfConfig()
-		class.NetAttachDefName = "rail"
-		class.AddVhostMount = true
-		claim := configapi.DefaultVfConfig()
-		claim.IfName = "net2"
-		results := []resourceapi.DeviceRequestAllocationResult{{Driver: consts.DriverName, Request: "nic/first"}}
-		eligible := sets.New("nic/first")
-		for _, requests := range [][]string{nil, {"nic"}} {
-			alloc := []resourceapi.DeviceAllocationConfiguration{params(resourceapi.AllocationConfigSourceClass, requests, class), params(resourceapi.AllocationConfigSourceClaim, []string{"nic/first"}, claim)}
-			configs, err := getMapOfOpaqueDeviceConfigForDevice(context.Background(), configapi.Decoder, alloc, eligible, results, "tenant")
-			Expect(err).NotTo(HaveOccurred())
-			got := configs["nic/first"]
-			Expect(got.NetAttachDefName).To(Equal("rail"))
-			Expect(got.IfName).To(Equal("net2"))
-			Expect(got.AddVhostMount).To(BeTrue())
-		}
-		// A claim may repeat the NAD named by its class, and may name one when
-		// the class names none.
-		claim.NetAttachDefName, claim.Driver = "rail", "vfio-pci"
-		alloc := []resourceapi.DeviceAllocationConfiguration{
-			params(resourceapi.AllocationConfigSourceClass, []string{"nic"}, class),
-			params(resourceapi.AllocationConfigSourceClaim, nil, claim),
-		}
-		configs, err := getMapOfOpaqueDeviceConfigForDevice(context.Background(), configapi.Decoder, alloc, eligible, results, "tenant")
-		Expect(err).NotTo(HaveOccurred())
-		Expect(configs["nic/first"].NetAttachDefName).To(Equal("rail"))
-		Expect(configs["nic/first"].Driver).To(Equal("vfio-pci"))
-		configs, err = getMapOfOpaqueDeviceConfigForDevice(context.Background(), configapi.Decoder, []resourceapi.DeviceAllocationConfiguration{params(resourceapi.AllocationConfigSourceClaim, nil, claim)}, eligible, results, "tenant")
-		Expect(err).NotTo(HaveOccurred())
-		Expect(configs["nic/first"].NetAttachDefName).To(Equal("rail"))
-		// A claim must not redirect the NAD selected by its class.
-		claim.NetAttachDefNamespace = "untrusted"
-		alloc[1] = params(resourceapi.AllocationConfigSourceClaim, nil, claim)
-		_, err = getMapOfOpaqueDeviceConfigForDevice(context.Background(), configapi.Decoder, alloc, eligible, results, "tenant")
-		Expect(err).To(MatchError(ContainSubstring(`claim network conflicts with the DeviceClass network for request "nic/first"`)))
-		Expect(err.Error()).NotTo(ContainSubstring("untrusted"))
-		claim.NetAttachDefName, claim.NetAttachDefNamespace = "other", ""
-		alloc[1] = params(resourceapi.AllocationConfigSourceClaim, nil, claim)
-		_, err = getMapOfOpaqueDeviceConfigForDevice(context.Background(), configapi.Decoder, alloc, eligible, results, "tenant")
-		Expect(err).To(MatchError(ContainSubstring("conflicts with the DeviceClass network")))
-		// A claim that names the class NAD with the claim's own namespace
-		// resolves to the same reference the class selects implicitly.
-		claim.NetAttachDefName, claim.NetAttachDefNamespace = "rail", "tenant"
-		alloc[1] = params(resourceapi.AllocationConfigSourceClaim, nil, claim)
-		configs, err = getMapOfOpaqueDeviceConfigForDevice(context.Background(), configapi.Decoder, alloc, eligible, results, "tenant")
-		Expect(err).NotTo(HaveOccurred())
-		Expect(configs["nic/first"].NetAttachDefName).To(Equal("rail"))
-		Expect(configs["nic/first"].NetAttachDefNamespace).To(Equal("tenant"))
-		// A claim that repeats the class NAD name without a namespace must not
-		// redirect a class-selected namespace to the claim's own.
-		namespaced := configapi.DefaultVfConfig()
-		namespaced.NetAttachDefName, namespaced.NetAttachDefNamespace = "rail", "fabric"
-		claim.NetAttachDefName, claim.NetAttachDefNamespace = "rail", ""
-		alloc = []resourceapi.DeviceAllocationConfiguration{
-			params(resourceapi.AllocationConfigSourceClass, []string{"nic"}, namespaced),
-			params(resourceapi.AllocationConfigSourceClaim, nil, claim),
-		}
-		_, err = getMapOfOpaqueDeviceConfigForDevice(context.Background(), configapi.Decoder, alloc, eligible, results, "tenant")
-		Expect(err).To(MatchError(ContainSubstring("conflicts with the DeviceClass network")))
-		configs, err = getMapOfOpaqueDeviceConfigForDevice(context.Background(), configapi.Decoder, alloc, eligible, results, "fabric")
-		Expect(err).NotTo(HaveOccurred(), "the same reference resolves in the claim's own namespace")
-		Expect(configs["nic/first"].NetAttachDefName).To(Equal("rail"))
-
-		// Without a class mapping, a later request-specific claim config wins.
-		claim.NetAttachDefName = "later-rail"
-		claim.AddVhostMount = true
-		class.AddVhostMount = false
-		alloc = []resourceapi.DeviceAllocationConfiguration{
-			params(resourceapi.AllocationConfigSourceClaim, nil, class),
-			params(resourceapi.AllocationConfigSourceClaim, []string{"nic/first"}, claim),
-		}
-		configs, err = getMapOfOpaqueDeviceConfigForDevice(context.Background(), configapi.Decoder, alloc, eligible, results, "tenant")
-		Expect(err).NotTo(HaveOccurred())
-		Expect(configs["nic/first"].NetAttachDefName).To(Equal("later-rail"))
-		Expect(configs["nic/first"].AddVhostMount).To(BeTrue())
 	})
+
 	It("reads consistent mapping snapshots while policies reconcile", func(ctx SpecContext) {
 		m.allocatable = drasriovtypes.AllocatableDevices{"vf": vf}
 		var wg sync.WaitGroup
@@ -1916,3 +1911,49 @@ var _ = Describe("Multus network mappings", func() {
 })
 
 func strPtr(s string) *string { return &s }
+
+// applyTestConfig adapts device-operation fixtures to the preflight/apply split.
+func (s *Manager) applyTestConfig(ctx context.Context, index *int, claim *resourceapi.ResourceClaim, cfg *vfapi.VfConfig, result *resourceapi.DeviceRequestAllocationResult) (*drasriovtypes.PreparedDevice, error) {
+	if _, exists := s.GetAllocatableDeviceByName(result.Device); !exists {
+		return nil, fmt.Errorf("device %s not found in allocatable devices", result.Device)
+	}
+	mode, err := NormalizeConfigurationMode(s.configurationMode)
+	if err != nil {
+		return nil, err
+	}
+	if err := cfg.Validate(mode); err != nil {
+		return nil, err
+	}
+	plan, err := s.planDevicePreparation(ctx, claim.Namespace, cfg, *result, s.GetAllocatableDevices())
+	if err != nil {
+		return nil, err
+	}
+	plan.IfName = cfg.IfName
+	if consts.IsStandaloneMode(mode) && plan.IfName == "" && plan.NetAttachDefRawConfig != "" {
+		plan.IfName = fmt.Sprintf("%s%d", s.defaultInterfacePrefix, *index)
+		*index++
+	}
+	return s.applyConfigOnDevice(ctx, claim, plan, true)
+}
+
+// addTestRequests fills missing request definitions in allocation-only fixtures.
+func addTestRequests(claim *resourceapi.ResourceClaim) {
+	if len(claim.Spec.Devices.Requests) != 0 || claim.Status.Allocation == nil {
+		return
+	}
+	seen := map[string]bool{}
+	for _, result := range claim.Status.Allocation.Devices.Results {
+		if seen[result.Request] {
+			continue
+		}
+		seen[result.Request] = true
+		parent, sub, _ := strings.Cut(result.Request, "/")
+		request := resourceapi.DeviceRequest{Name: parent}
+		if sub == "" {
+			request.Exactly = &resourceapi.ExactDeviceRequest{DeviceClassName: "test-class"}
+		} else {
+			request.FirstAvailable = []resourceapi.DeviceSubRequest{{Name: sub, DeviceClassName: "test-class"}}
+		}
+		claim.Spec.Devices.Requests = append(claim.Spec.Devices.Requests, request)
+	}
+}

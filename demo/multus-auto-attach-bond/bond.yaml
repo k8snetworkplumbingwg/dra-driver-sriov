@@ -64,7 +64,7 @@ spec:
 apiVersion: resource.k8s.io/v1
 kind: DeviceClass
 metadata:
-  name: auto-attach-bond
+  name: auto-attach-bond-primary
 spec:
   selectors:
   - cel:
@@ -78,6 +78,28 @@ spec:
       parameters:
         apiVersion: sriovnetwork.k8snetworkplumbingwg.io/v1alpha1
         kind: VfConfig
+        ifName: net1
+        netAttachDefNamespace: dra-multus-bond
+        netAttachDefName: bond-vf
+---
+apiVersion: resource.k8s.io/v1
+kind: DeviceClass
+metadata:
+  name: auto-attach-bond-backup
+spec:
+  selectors:
+  - cel:
+      expression: >-
+        device.driver == "sriovnetwork.k8snetworkplumbingwg.io" &&
+        has(device.attributes["k8s.cni.cncf.io"].resourceName) &&
+        device.attributes["k8s.cni.cncf.io"].resourceName == "example.com/bond"
+  config:
+  - opaque:
+      driver: sriovnetwork.k8snetworkplumbingwg.io
+      parameters:
+        apiVersion: sriovnetwork.k8snetworkplumbingwg.io/v1alpha1
+        kind: VfConfig
+        ifName: net2
         netAttachDefNamespace: dra-multus-bond
         netAttachDefName: bond-vf
 ---
@@ -92,25 +114,10 @@ spec:
       requests:
       - name: primary
         exactly:
-          deviceClassName: auto-attach-bond
+          deviceClassName: auto-attach-bond-primary
       - name: backup
         exactly:
-          deviceClassName: auto-attach-bond
-      config:
-      - requests: [primary]
-        opaque:
-          driver: sriovnetwork.k8snetworkplumbingwg.io
-          parameters:
-            apiVersion: sriovnetwork.k8snetworkplumbingwg.io/v1alpha1
-            kind: VfConfig
-            ifName: net1
-      - requests: [backup]
-        opaque:
-          driver: sriovnetwork.k8snetworkplumbingwg.io
-          parameters:
-            apiVersion: sriovnetwork.k8snetworkplumbingwg.io/v1alpha1
-            kind: VfConfig
-            ifName: net2
+          deviceClassName: auto-attach-bond-backup
 ---
 apiVersion: apps/v1
 kind: Deployment

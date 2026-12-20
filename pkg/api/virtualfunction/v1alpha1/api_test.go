@@ -51,18 +51,83 @@ var _ = Describe("VfConfig", func() {
 	})
 
 	Describe("Validate", func() {
-		DescribeTable("accepts valid partial configs", func(config *VfConfig) {
-			Expect(config.Validate()).To(Succeed())
-		},
-			Entry("with defaults", DefaultVfConfig()),
-			Entry("with a driver only", &VfConfig{Driver: "vfio-pci"}),
-			Entry("with a NAD name only", &VfConfig{NetAttachDefName: "test-network"}),
-			Entry("with a cross-namespace NAD", &VfConfig{NetAttachDefName: "test-network", NetAttachDefNamespace: "fabric"}),
-		)
+		Context("Success Cases", func() {
+			It("should validate config with all required fields", func() {
+				config := &VfConfig{
+					Driver:                "vfio-pci",
+					NetAttachDefName:      "test-network",
+					NetAttachDefNamespace: "admin",
+				}
+				err := config.Validate(string(consts.ConfigurationModeStandalone))
+				Expect(err).NotTo(HaveOccurred())
+			})
 
-		It("rejects a namespace without a NAD name", func() {
-			config := &VfConfig{NetAttachDefNamespace: "fabric"}
-			Expect(config.Validate()).To(MatchError("network namespace requires a NAD name"))
+			It("should validate config with additional optional fields", func() {
+				config := &VfConfig{
+					Driver:                "netdevice",
+					NetAttachDefName:      "test-network",
+					IfName:                "eth0",
+					AddVhostMount:         true,
+					NetAttachDefNamespace: "default",
+				}
+				err := config.Validate(string(consts.ConfigurationModeStandalone))
+				Expect(err).NotTo(HaveOccurred())
+			})
+
+			It("should allow VFIO without CNI configuration", func() {
+				config := &VfConfig{
+					Driver: "vfio-pci",
+				}
+				err := config.Validate(string(consts.ConfigurationModeStandalone))
+				Expect(err).NotTo(HaveOccurred())
+			})
+		})
+
+		It("should allow an empty driver to leave binding unchanged", func() {
+			config := &VfConfig{
+				NetAttachDefName:      "test-network",
+				NetAttachDefNamespace: "admin",
+			}
+			Expect(config.Validate(string(consts.ConfigurationModeStandalone))).To(Succeed())
+		})
+
+		Context("Error Cases", func() {
+			It("should return error when a standalone NAD namespace is missing", func() {
+				config := &VfConfig{
+					Driver:           "",
+					NetAttachDefName: "test-network",
+				}
+				err := config.Validate(string(consts.ConfigurationModeStandalone))
+				Expect(err).To(HaveOccurred())
+				Expect(err.Error()).To(Equal("standalone attachment requires netAttachDefName and netAttachDefNamespace"))
+			})
+
+			It("should return error when a NAD namespace has no name", func() {
+				config := &VfConfig{
+					Driver:                "vfio-pci",
+					NetAttachDefNamespace: "admin",
+				}
+				err := config.Validate(string(consts.ConfigurationModeStandalone))
+				Expect(err).To(HaveOccurred())
+				Expect(err.Error()).To(Equal("netAttachDefNamespace requires netAttachDefName"))
+			})
+
+			It("should return error when a standalone kernel attachment has no NAD", func() {
+				config := &VfConfig{
+					Driver:           "",
+					NetAttachDefName: "",
+				}
+				err := config.Validate(string(consts.ConfigurationModeStandalone))
+				Expect(err).To(HaveOccurred())
+				Expect(err.Error()).To(Equal("standalone attachment requires netAttachDefName and netAttachDefNamespace"))
+			})
+
+			It("should validate default configuration according to the networking mode", func() {
+				config := DefaultVfConfig()
+				err := config.Validate(string(consts.ConfigurationModeStandalone))
+				Expect(err).To(HaveOccurred())
+				Expect(config.Validate(string(consts.ConfigurationModeMultus))).To(Succeed())
+			})
 		})
 	})
 

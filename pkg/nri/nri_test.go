@@ -31,9 +31,10 @@ import (
 	"k8s.io/kubernetes/pkg/kubelet/checkpointmanager"
 	ctrlclientfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 
-	configapi "github.com/k8snetworkplumbingwg/dra-driver-sriov/pkg/api/virtualfunction/v1alpha1"
+	vfapi "github.com/k8snetworkplumbingwg/dra-driver-sriov/pkg/api/virtualfunction/v1alpha1"
 	cnimock "github.com/k8snetworkplumbingwg/dra-driver-sriov/pkg/cni/mock"
 	"github.com/k8snetworkplumbingwg/dra-driver-sriov/pkg/consts"
+	"github.com/k8snetworkplumbingwg/dra-driver-sriov/pkg/devicestate"
 	"github.com/k8snetworkplumbingwg/dra-driver-sriov/pkg/flags"
 	"github.com/k8snetworkplumbingwg/dra-driver-sriov/pkg/podmanager"
 	"github.com/k8snetworkplumbingwg/dra-driver-sriov/pkg/types"
@@ -170,7 +171,7 @@ var _ = Describe("NRI Plugin", func() {
 
 		flags := &types.Flags{
 			DefaultInterfacePrefix:      "vfnet",
-			KubeletPluginsDirectoryPath: "/tmp",
+			KubeletPluginsDirectoryPath: GinkgoT().TempDir(),
 		}
 		cfg = &types.Config{Flags: flags}
 
@@ -212,7 +213,7 @@ var _ = Describe("NRI Plugin", func() {
 				PodUID:             pod.Uid,
 			},
 		}
-		Expect(podManager.Set(k8stypes.UID(pod.Uid), k8stypes.UID("claim-1"), prepared)).To(Succeed())
+		storeTrustedNRIClaim(plugin, pod, prepared)
 
 		mockCNI.EXPECT().
 			AttachNetwork(gomock.Any(), pod, "/proc/123/ns/net", prepared[0]).
@@ -220,6 +221,33 @@ var _ = Describe("NRI Plugin", func() {
 
 		// The goroutine uses a channel to update claim status; we don't rely on it here
 		Expect(plugin.RunPodSandbox(ctx, pod)).To(Succeed())
+	})
+
+	DescribeTable("rejects unverified saved state before any CNI attachment", func(legacy bool) {
+		prepared := types.PreparedDevices{{IfName: "vfnet0", PciAddress: "0000:00:00.1"}}
+		claim := storeTrustedNRIClaim(plugin, pod, prepared)
+		var provenance *types.PreparedClaimMeta
+		if !legacy {
+			meta, found := podManager.ClaimProvenance(k8stypes.UID(pod.Uid), claim.UID)
+			Expect(found).To(BeTrue())
+			meta.ConfigFingerprint = "mismatch"
+			provenance = &meta
+		}
+		Expect(podManager.Set(k8stypes.UID(pod.Uid), claim.UID, prepared, provenance)).To(Succeed())
+		// No AttachNetwork expectation: any CNI call before rejection fails the spec.
+		Expect(plugin.RunPodSandbox(ctx, pod)).To(MatchError(ContainSubstring("migration")))
+		Expect(plugin.networkDeviceDataUpdateChan).To(BeEmpty())
+		_, found := podManager.Get(k8stypes.UID(pod.Uid), claim.UID)
+		Expect(found).To(BeTrue(), "unverified state must remain available for cleanup")
+	}, Entry("legacy record", true), Entry("fingerprint mismatch", false))
+
+	It("skips CNI ADD and DEL for trusted VFIO without a NAD", func() {
+		prepared := types.PreparedDevices{{Config: &vfapi.VfConfig{Driver: "vfio-pci"}}}
+		storeTrustedNRIClaim(plugin, pod, prepared)
+		// No CNI expectations: this mode exposes devices without attaching a network.
+		Expect(plugin.RunPodSandbox(ctx, pod)).To(Succeed())
+		Expect(plugin.StopPodSandbox(ctx, pod)).To(Succeed())
+		Expect(prepared[0].NetAttachDefConfig).To(BeEmpty())
 	})
 
 	It("returns error when CNI attach fails", func() {
@@ -231,7 +259,7 @@ var _ = Describe("NRI Plugin", func() {
 				PodUID:             pod.Uid,
 			},
 		}
-		Expect(podManager.Set(k8stypes.UID(pod.Uid), k8stypes.UID("claim-1"), prepared)).To(Succeed())
+		storeTrustedNRIClaim(plugin, pod, prepared)
 
 		mockCNI.EXPECT().
 			AttachNetwork(gomock.Any(), pod, "/proc/123/ns/net", prepared[0]).
@@ -285,7 +313,7 @@ var _ = Describe("NRI Plugin", func() {
 				},
 			},
 		}
-		Expect(podManager.Set(k8stypes.UID(pod.Uid), claimUID, prepared)).To(Succeed())
+		storeTrustedNRIClaim(plugin, pod, prepared)
 
 		expectedNetworkData := &resourceapi.NetworkDeviceData{
 			InterfaceName: "net1",
@@ -335,7 +363,7 @@ var _ = Describe("NRI Plugin", func() {
 				},
 			},
 		}
-		Expect(podManager.Set(k8stypes.UID(pod.Uid), claimUID, prepared)).To(Succeed())
+		storeTrustedNRIClaim(plugin, pod, prepared)
 
 		mockCNI.EXPECT().
 			AttachNetwork(gomock.Any(), pod, "/proc/123/ns/net", prepared[0]).
@@ -355,7 +383,7 @@ var _ = Describe("NRI Plugin", func() {
 				PodUID:             pod.Uid,
 			},
 		}
-		Expect(podManager.Set(k8stypes.UID(pod.Uid), k8stypes.UID("claim-1"), prepared)).To(Succeed())
+		Expect(podManager.Set(k8stypes.UID(pod.Uid), k8stypes.UID("claim-1"), prepared, nil)).To(Succeed())
 
 		mockCNI.EXPECT().
 			DetachNetwork(gomock.Any(), pod, "/proc/123/ns/net", prepared[0]).
@@ -373,7 +401,7 @@ var _ = Describe("NRI Plugin", func() {
 				PodUID:             pod.Uid,
 			},
 		}
-		Expect(podManager.Set(k8stypes.UID(pod.Uid), k8stypes.UID("claim-1"), prepared)).To(Succeed())
+		Expect(podManager.Set(k8stypes.UID(pod.Uid), k8stypes.UID("claim-1"), prepared, nil)).To(Succeed())
 
 		// Pod without network namespace
 		podNoNetNS := &api.PodSandbox{
@@ -411,7 +439,7 @@ var _ = Describe("NRI Plugin", func() {
 				PodUID:             pod.Uid,
 			},
 		}
-		Expect(podManager.Set(k8stypes.UID(pod.Uid), k8stypes.UID("claim-1"), prepared)).To(Succeed())
+		Expect(podManager.Set(k8stypes.UID(pod.Uid), k8stypes.UID("claim-1"), prepared, nil)).To(Succeed())
 
 		mockCNI.EXPECT().
 			DetachNetwork(gomock.Any(), pod, "/proc/123/ns/net", prepared[0]).
@@ -427,7 +455,7 @@ var _ = Describe("NRI Plugin Creation", func() {
 	It("creates a new NRI plugin successfully", func() {
 		flags := &types.Flags{
 			DefaultInterfacePrefix:      "net",
-			KubeletPluginsDirectoryPath: "/tmp",
+			KubeletPluginsDirectoryPath: GinkgoT().TempDir(),
 		}
 		cfg := &types.Config{
 			Flags: flags,
@@ -513,7 +541,7 @@ var _ = Describe("NRI Update Network Device Data Runner", func() {
 			Device: drapbv1.Device{PoolName: "pool-a", DeviceName: "dev-a"},
 			PodUID: string(podUID),
 		}}
-		Expect(pm.Set(podUID, claimUID, prepared)).To(Succeed())
+		Expect(pm.Set(podUID, claimUID, prepared, nil)).To(Succeed())
 	})
 
 	It("stops when context is cancelled", func() {
@@ -812,7 +840,7 @@ var _ = Describe("NRI Update Network Device Data Runner", func() {
 			Device:              drapbv1.Device{PoolName: "pool-a", DeviceName: "dev-b"},
 			PodUID:              string(podUID),
 		}
-		Expect(pm.Set(podUID, claimUID, types.PreparedDevices{prepared[0], deviceB})).To(Succeed())
+		Expect(pm.Set(podUID, claimUID, types.PreparedDevices{prepared[0], deviceB}, nil)).To(Succeed())
 		refused := &types.NetworkDataChanStruct{
 			PreparedDevice:    prepared[0],
 			NetworkDeviceData: &resourceapi.NetworkDeviceData{InterfaceName: "net1", IPs: []string{"10.10.0.10/24"}},
@@ -881,7 +909,7 @@ var _ = Describe("NRI Update Network Device Data Runner", func() {
 			Device:              drapbv1.Device{PoolName: "pool-a", DeviceName: "dev-b"},
 			PodUID:              string(podUID),
 		}
-		Expect(pm.Set(podUID, claimUID, types.PreparedDevices{prepared[0], deviceB})).To(Succeed())
+		Expect(pm.Set(podUID, claimUID, types.PreparedDevices{prepared[0], deviceB}, nil)).To(Succeed())
 		plugin := &Plugin{
 			podManager:                  checkpointRefuses{DeviceStore: pm, refuse: deviceNamed("dev-a")},
 			k8sClient:                   flags.ClientSets{Interface: fake},
@@ -914,7 +942,7 @@ var _ = Describe("NRI Update Network Device Data Runner", func() {
 			Device:              drapbv1.Device{PoolName: "pool-a", DeviceName: "dev-b"},
 			PodUID:              string(podUID),
 		}
-		Expect(pm.Set(podUID, claimUID, types.PreparedDevices{prepared[0], deviceB})).To(Succeed())
+		Expect(pm.Set(podUID, claimUID, types.PreparedDevices{prepared[0], deviceB}, nil)).To(Succeed())
 		plugin := &Plugin{
 			podManager:                  cancelsOnFirstWrite{DeviceStore: pm, cancel: cancel, writes: &writes},
 			k8sClient:                   flags.ClientSets{Interface: k8sfake.NewSimpleClientset(newClaim())},
@@ -934,7 +962,7 @@ var _ = Describe("NRI Update Network Device Data Runner", func() {
 		cfg := &types.Config{Flags: &types.Flags{KubeletPluginsDirectoryPath: GinkgoT().TempDir()}}
 		store, err := podmanager.NewPodManager(cfg)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(store.Set(podUID, claimUID, prepared)).To(Succeed())
+		Expect(store.Set(podUID, claimUID, prepared, nil)).To(Succeed())
 		plugin := &Plugin{
 			podManager:                  store,
 			k8sClient:                   flags.ClientSets{Interface: k8sfake.NewSimpleClientset(newClaim())},
@@ -1094,7 +1122,7 @@ var _ = Describe("NRI Plugin Start and Stop", func() {
 			PciAddress:          "0000:00:00.1",
 			PodUID:              pod.Uid,
 		}}
-		Expect(podManager.Set(k8stypes.UID(pod.Uid), k8stypes.UID("claim-1"), prepared)).To(Succeed())
+		Expect(podManager.Set(k8stypes.UID(pod.Uid), k8stypes.UID("claim-1"), prepared, nil)).To(Succeed())
 		mockCNI.EXPECT().
 			AttachNetwork(gomock.Any(), pod, "/proc/123/ns/net", prepared[0]).
 			Return(&resourceapi.NetworkDeviceData{InterfaceName: "net1"}, map[string]any{}, nil).
@@ -1105,6 +1133,7 @@ var _ = Describe("NRI Plugin Start and Stop", func() {
 		plugin.cniRuntime = mockCNI
 		// The claim does not exist, so the runner skips every update it gets to.
 		plugin.k8sClient = flags.ClientSets{Interface: k8sfake.NewSimpleClientset()}
+		storeTrustedNRIClaim(plugin, pod, prepared)
 		Expect(plugin.Start(context.Background())).To(Succeed())
 
 		var wg sync.WaitGroup
@@ -1137,7 +1166,7 @@ var _ = Describe("NRI RunPodSandbox backpressure", func() {
 			Linux: &api.LinuxPodSandbox{Namespaces: []*api.LinuxNamespace{{Type: "network", Path: "/proc/123/ns/net"}}},
 		}
 		prepared := types.PreparedDevices{{IfName: "vfnet0", PciAddress: "0000:00:00.1", PodUID: pod.Uid}}
-		Expect(podManager.Set(k8stypes.UID(pod.Uid), k8stypes.UID("claim-1"), prepared)).To(Succeed())
+		Expect(podManager.Set(k8stypes.UID(pod.Uid), k8stypes.UID("claim-1"), prepared, nil)).To(Succeed())
 		mockCNI.EXPECT().
 			AttachNetwork(gomock.Any(), pod, "/proc/123/ns/net", prepared[0]).
 			Return(&resourceapi.NetworkDeviceData{InterfaceName: "net1"}, map[string]any{}, nil)
@@ -1148,6 +1177,7 @@ var _ = Describe("NRI RunPodSandbox backpressure", func() {
 			cniRuntime:                  mockCNI,
 			networkDeviceDataUpdateChan: make(chan types.NetworkDataChanStructList, 1),
 		}
+		storeTrustedNRIClaim(plugin, pod, prepared)
 		plugin.networkDeviceDataUpdateChan <- types.NetworkDataChanStructList{}
 
 		returned := make(chan error, 1)
@@ -1362,10 +1392,10 @@ var _ = Describe("NRI updateNetworkDeviceData ordering", func() {
 					DeviceName: "dev-a",
 				},
 				PodUID: string(podUID),
-				Config: &configapi.VfConfig{NetAttachDefName: "net-a"},
+				Config: &vfapi.VfConfig{NetAttachDefName: "net-a"},
 			},
 		}
-		Expect(pm.Set(podUID, claimUID, prepared)).To(Succeed())
+		Expect(pm.Set(podUID, claimUID, prepared, nil)).To(Succeed())
 	})
 
 	It("does not update claim status when checkpoint persistence fails", func() {
@@ -1374,7 +1404,7 @@ var _ = Describe("NRI updateNetworkDeviceData ordering", func() {
 		cm := &togglableCheckpointManager{delegate: realCM}
 		pm, err = podmanager.NewPodManagerWithCheckpointManager(cm)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(pm.Set(podUID, claimUID, prepared)).To(Succeed())
+		Expect(pm.Set(podUID, claimUID, prepared, nil)).To(Succeed())
 
 		plugin := newPlugin(newClaim())
 		// Refuse only the write the update itself makes; the ones above had to land.
@@ -1510,3 +1540,43 @@ var _ = Describe("NRI updateNetworkDeviceData ordering", func() {
 		Expect(got.Status.Devices[1].Device).To(Equal("dev-b"), "the entry prepare added during the conflict window must survive")
 	})
 })
+
+// storeTrustedNRIClaim connects NRI fixtures to a matching class-only allocation and saved provenance.
+func storeTrustedNRIClaim(plugin *Plugin, pod *api.PodSandbox, devices types.PreparedDevices) *resourceapi.ResourceClaim {
+	claim := &resourceapi.ResourceClaim{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "claim-1", UID: "claim-1"}}
+	claim.Spec.Devices.Requests = []resourceapi.DeviceRequest{{Name: "request-a", Exactly: &resourceapi.ExactDeviceRequest{DeviceClassName: "test-class"}}}
+	claim.Status.ReservedFor = []resourceapi.ResourceClaimConsumerReference{{UID: k8stypes.UID(pod.Uid)}}
+	claim.Status.Allocation = &resourceapi.AllocationResult{Devices: resourceapi.DeviceAllocationResult{Results: []resourceapi.DeviceRequestAllocationResult{{Request: "request-a", Driver: consts.DriverName, Pool: "pool-a", Device: "dev-a"}}}}
+	cfg := vfapi.DefaultVfConfig()
+	cfg.NetAttachDefName = "net1"
+	cfg.NetAttachDefNamespace = "admin"
+	if len(devices) > 0 && devices[0].Config != nil {
+		cfg = devices[0].Config.DeepCopy()
+	}
+	cfg.APIVersion = vfapi.GroupName + "/v1alpha1"
+	cfg.Kind = vfapi.VfConfigKind
+	raw, err := runtime.Encode(vfapi.Decoder.(runtime.Encoder), cfg)
+	Expect(err).NotTo(HaveOccurred())
+	claim.Status.Allocation.Devices.Config = []resourceapi.DeviceAllocationConfiguration{{Source: resourceapi.AllocationConfigSourceClass, DeviceConfiguration: resourceapi.DeviceConfiguration{Opaque: &resourceapi.OpaqueDeviceConfiguration{Driver: consts.DriverName, Parameters: runtime.RawExtension{Raw: raw}}}}}
+	for _, device := range devices {
+		device.Config = cfg.DeepCopy()
+		device.PodUID = pod.Uid
+		device.ClaimNamespacedName = kubeletplugin.NamespacedObject{NamespacedName: k8stypes.NamespacedName{Namespace: claim.Namespace, Name: claim.Name}, UID: claim.UID}
+		device.Device = drapbv1.Device{RequestNames: []string{"request-a"}, PoolName: "pool-a", DeviceName: "dev-a"}
+		if device.IfName == "" {
+			device.IfName = "vfnet0"
+		}
+		if device.NetAttachDefConfig == "" && cfg.Driver != "vfio-pci" {
+			device.NetAttachDefConfig = `{"cniVersion":"1.0.0","type":"sriov","name":"net1"}`
+		}
+	}
+	resolved, err := devicestate.ResolveClaimConfiguration(claim, string(consts.ConfigurationModeStandalone))
+	Expect(err).NotTo(HaveOccurred())
+	plugin.k8sClient.Client = ctrlclientfake.NewClientBuilder().WithScheme(flags.Scheme).WithRuntimeObjects(claim).Build()
+	manager, ok := plugin.podManager.(*podmanager.PodManager)
+	Expect(ok).To(BeTrue())
+	fingerprint, err := resolved.Fingerprint()
+	Expect(err).NotTo(HaveOccurred())
+	Expect(manager.Set(k8stypes.UID(pod.Uid), claim.UID, devices, &types.PreparedClaimMeta{ConfigPolicyVersion: resolved.ConfigPolicyVersion, ConfigFingerprint: fingerprint})).To(Succeed())
+	return claim
+}

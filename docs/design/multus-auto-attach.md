@@ -31,7 +31,7 @@ resource name. The driver uses that match at prepare time to write the Pod's ann
 
 | Mode | Behavior |
 |---|---|
-| `STANDALONE` | Unchanged. NRI handles the attach; the NAD for the sriov-cni configuration comes from the `VfConfig` or, when it names none, from the administrator's device attributes. |
+| `STANDALONE` | NRI handles attachment using the explicit NAD name and namespace in the administrator-owned DeviceClass. VFIO without CNI may omit both. |
 | `MULTUS` | The driver publishes selections for eligible VFs with a NAD mapping. Pods without such a mapping can select their networks through the Pod annotation. |
 
 ## NAD resolution
@@ -42,9 +42,9 @@ behavior, including networks that do not use a resource name at all.
 
 For a participating VF, the NAD reference is resolved once per preparation, in this order:
 
-1. The merged `VfConfig` (DeviceClass or claim). A claim may repeat the class-selected
-   NAD or name one when the class names none, but must not redirect it; the namespace
-   defaults to the claim's namespace.
+1. The administrator-owned DeviceClass `VfConfig`. SR-IOV configuration in claims
+   and templates is rejected. In Multus mode, an omitted namespace defaults to the
+   claim's namespace; use a protected namespace for authoritative networks.
 2. The administrator's device attributes: `sriovnetwork.k8snetworkplumbingwg.io/netAttachDefName`,
    with an optional `netAttachDefNamespace` (defaults to the claim's namespace).
 
@@ -96,8 +96,13 @@ conflict; concurrent manual edits are preserved.
 
 ## Failure and rollback
 
-A claim, CDI, or Multus reconciliation error fails the call and triggers rollback
-for every claim in the batch, including claims prepared by an earlier call.
+A prepare, CDI, or Multus reconciliation error rolls back new preparations from
+the call. Previously prepared claims must pass configuration-provenance checks
+before reuse. Rejected cached records remain available for cleanup and are excluded
+from Pod CDI and new attachments; they are not rolled back as new preparations.
+Configuration rejection is reported per claim. Multus publication waits for all
+batch claims to succeed. If publication fails, shared Pod CDI is restored using
+only the verified devices retained from earlier preparations.
 If the API server commits the annotation patch and the response is lost, the
 selection can remain on the Pod. Selections published by an earlier prepare
 also remain after rollback. Unprepare removes the claim's CDI spec and device-info.
@@ -125,8 +130,8 @@ in MULTUS mode. The device-info host path
 the standalone driver chart mounts it; operator-managed installations must add it.
 
 Only trusted administrators should write the authoritative NADs, the `DeviceAttributes`
-that publish the network reference, and the DeviceClasses that name one. A claim cannot
-redirect a class-selected network.
+that publish the network reference, and the DeviceClasses that name one. Claims
+select classes and cannot supply SR-IOV configuration.
 
 ## Limitations
 
