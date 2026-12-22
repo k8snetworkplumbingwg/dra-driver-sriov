@@ -409,47 +409,22 @@ var _ = Describe("Host", func() {
 		})
 
 		Context("GetIBPKey", func() {
-			It("should return the pkey read from the VF netdev", func() {
-				fs.Dirs = []string{
-					"sys/bus/pci/devices/0000:02:00.1/net",
-					"sys/bus/pci/devices/0000:02:00.1/net/ib0",
-					"sys/class/net/ib0",
-				}
-				fs.Files = map[string][]byte{
-					"sys/class/net/ib0/pkey": []byte("0x7fff\n"),
-				}
-				tearDown = fs.Use()
+			It("should return the default pkey reported by sriovnet", func() {
+				hTest := host.NewHostForTest(nil, &host.FakeSriovnetProvider{DefaultPKey: "0x7fff\n"})
 
-				Expect(h.GetIBPKey("0000:02:00.1")).To(Equal("0x7fff"))
+				Expect(hTest.GetIBPKey("0000:02:00.1")).To(Equal("0x7fff"))
 			})
 
-			It("should return empty string when the netdev has no pkey file", func() {
-				fs.Dirs = []string{
-					"sys/bus/pci/devices/0000:02:00.1/net",
-					"sys/bus/pci/devices/0000:02:00.1/net/eth0",
-					"sys/class/net/eth0",
-				}
-				tearDown = fs.Use()
+			It("should return empty string when the pkey lookup fails", func() {
+				hTest := host.NewHostForTest(nil, &host.FakeSriovnetProvider{DefaultPKeyError: fmt.Errorf("no InfiniBand port")})
 
-				Expect(h.GetIBPKey("0000:02:00.1")).To(BeEmpty())
+				Expect(hTest.GetIBPKey("0000:02:00.1")).To(BeEmpty())
 			})
 
-			It("should return empty string when the VF has no netdev", func() {
-				fs.Dirs = []string{
-					"sys/bus/pci/devices/0000:02:00.1/net",
-				}
-				tearDown = fs.Use()
+			It("should return empty string when the device has no default pkey", func() {
+				hTest := host.NewHostForTest(nil, &host.FakeSriovnetProvider{DefaultPKey: ""})
 
-				Expect(h.GetIBPKey("0000:02:00.1")).To(BeEmpty())
-			})
-
-			It("should return empty string when the net directory does not exist", func() {
-				fs.Dirs = []string{
-					"sys/bus/pci/devices/0000:02:00.1",
-				}
-				tearDown = fs.Use()
-
-				Expect(h.GetIBPKey("0000:02:00.1")).To(BeEmpty())
+				Expect(hTest.GetIBPKey("0000:02:00.1")).To(BeEmpty())
 			})
 		})
 	})

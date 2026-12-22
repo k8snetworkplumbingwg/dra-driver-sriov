@@ -41,10 +41,18 @@ func (f *FakeNetlinkProvider) GetDevLinkDeviceEswitchMode(_ string) (string, err
 
 // FakeSriovnetProvider is a configurable SriovnetProvider for use in unit tests.
 type FakeSriovnetProvider struct {
+	// DefaultPKey is returned by GetDefaultPKeyFromPci on success.
+	DefaultPKey string
+	// DefaultPKeyError, when non-nil, is returned instead of DefaultPKey.
+	DefaultPKeyError error
 	// UplinkName is returned by GetUplinkRepresentor on success.
 	UplinkName string
 	// UplinkError, when non-nil, is returned instead of UplinkName.
 	UplinkError error
+}
+
+func (f *FakeSriovnetProvider) GetDefaultPKeyFromPci(_ string) (string, error) {
+	return f.DefaultPKey, f.DefaultPKeyError
 }
 
 func (f *FakeSriovnetProvider) GetUplinkRepresentor(_ string) (string, error) {
