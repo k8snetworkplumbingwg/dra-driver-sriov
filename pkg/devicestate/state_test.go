@@ -1307,7 +1307,7 @@ var _ = Describe("Manager", Serial, func() {
 			mockHost.EXPECT().ConfigureVF("eth0", new(3), vfLink).Return(&configapi.VFLinkConfig{Trust: new(false)}, nil)
 
 			ifNameIndex := 0
-			preparedDevice, err := m.applyConfigOnDevice(context.Background(), &ifNameIndex, claim, config, result)
+			preparedDevice, err := applyTestDeviceConfig(context.Background(), m, &ifNameIndex, claim, config, result)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(preparedDevice).NotTo(BeNil())
 			Expect(preparedDevice.OriginalVFConfig).To(Equal(&configapi.VFLinkConfig{Trust: new(false)}))
@@ -1324,7 +1324,7 @@ var _ = Describe("Manager", Serial, func() {
 			config := &configapi.VfConfig{Driver: "netdevice", NetAttachDefName: "test-net", VF: &configapi.VFLinkConfig{Trust: new(false)}}
 			result := &resourceapi.DeviceRequestAllocationResult{Device: "device1"}
 			index := 0
-			prepared, err := m.applyConfigOnDevice(context.Background(), &index, &resourceapi.ResourceClaim{}, config, result)
+			prepared, err := applyTestDeviceConfig(context.Background(), m, &index, &resourceapi.ResourceClaim{}, config, result)
 			Expect(prepared).To(BeNil())
 			Expect(err).To(MatchError(ContainSubstring("native InfiniBand VF configuration only supports linkState")))
 		})
@@ -1381,7 +1381,7 @@ var _ = Describe("Manager", Serial, func() {
 			mockHost.EXPECT().ConfigureVF("eth0", new(3), vfLink).Return(&configapi.VFLinkConfig{}, nil)
 
 			ifNameIndex := 0
-			preparedDevice, err := m.applyConfigOnDevice(context.Background(), &ifNameIndex, claim, config, result)
+			preparedDevice, err := applyTestDeviceConfig(context.Background(), m, &ifNameIndex, claim, config, result)
 			Expect(err).NotTo(HaveOccurred())
 
 			var cniConfig map[string]interface{}
@@ -1436,7 +1436,7 @@ var _ = Describe("Manager", Serial, func() {
 			mockHost.EXPECT().RestoreDeviceDriver("0000:01:00.1", "ixgbevf").Return(nil)
 
 			ifNameIndex := 0
-			_, err := m.applyConfigOnDevice(context.Background(), &ifNameIndex, claim, config, result)
+			_, err := applyTestDeviceConfig(context.Background(), m, &ifNameIndex, claim, config, result)
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("error getting VFIO device file"))
 		})
@@ -1468,7 +1468,7 @@ var _ = Describe("Manager", Serial, func() {
 			mockHost.EXPECT().BindDeviceDriver("0000:01:00.1", config).Return("", nil)
 
 			ifNameIndex := 0
-			preparedDevice, err := m.applyConfigOnDevice(context.Background(), &ifNameIndex, claim, config, result)
+			preparedDevice, err := applyTestDeviceConfig(context.Background(), m, &ifNameIndex, claim, config, result)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(preparedDevice).NotTo(BeNil())
 		})
@@ -1508,7 +1508,7 @@ var _ = Describe("Manager", Serial, func() {
 			mockHost.EXPECT().RestoreDeviceDriver("0000:01:00.1", "ixgbevf").Return(nil)
 
 			ifNameIndex := 0
-			_, err := m.applyConfigOnDevice(context.Background(), &ifNameIndex, claim, config, result)
+			_, err := applyTestDeviceConfig(context.Background(), m, &ifNameIndex, claim, config, result)
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("failed to configure VF attributes"))
 		})

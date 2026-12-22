@@ -314,10 +314,10 @@ func (s *Manager) planDevicePreparation(ctx context.Context, namespace string, c
 	}
 	// Reject unsupported native options before persisting cleanup metadata or
 	// binding a driver. MULTUS leaves VF configuration to its CNI plugin.
-	if s.isStandaloneMode() && config.VF != nil {
-		if linkType := deviceInfo.Attributes[consts.AttributeLinkType].StringValue; linkType != nil {
+	if consts.IsStandaloneMode(s.configurationMode) && config.VF != nil {
+		if linkType := device.Attributes[consts.AttributeLinkType].StringValue; linkType != nil {
 			if err := config.VF.ValidateLinkType(*linkType); err != nil {
-				return nil, fmt.Errorf("cannot configure native VF attributes for device %s: %w", result.Device, err)
+				return drasriovtypes.DevicePreparation{}, fmt.Errorf("cannot configure native VF attributes for device %s: %w", result.Device, err)
 			}
 		}
 	}
@@ -375,7 +375,7 @@ func (s *Manager) planDevicePreparation(ctx context.Context, namespace string, c
 		if config.VF != nil {
 			netAttachDefRawConfig, err = drasriovtypes.RemoveOwnedVFAttributesFromNetConf(netAttachDefRawConfig, config.VF)
 			if err != nil {
-				return nil, fmt.Errorf("error removing DRA-owned VF attributes from sriov-cni config: %w", err)
+				return drasriovtypes.DevicePreparation{}, fmt.Errorf("error removing DRA-owned VF attributes from sriov-cni config: %w", err)
 			}
 		}
 	}
