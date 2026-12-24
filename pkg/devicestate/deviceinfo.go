@@ -2,8 +2,11 @@ package devicestate
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"reflect"
 	"strings"
 
 	nettypes "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
@@ -23,6 +26,10 @@ func NewDeviceInfoStore() DeviceInfoStore {
 	return nadDeviceInfoUtils{}
 }
 
+func (nadDeviceInfoUtils) LoadDeviceInfoFromDP(resourceName, deviceID string) (*nettypes.DeviceInfo, error) {
+	return nadutils.LoadDeviceInfoFromDP(resourceName, deviceID)
+}
+
 // CleanDeviceInfoForDP delegates DP device-info cleanup to NAD utility helpers.
 func (nadDeviceInfoUtils) CleanDeviceInfoForDP(resourceName, deviceID string) error {
 	return nadutils.CleanDeviceInfoForDP(resourceName, deviceID)
@@ -33,8 +40,12 @@ func (nadDeviceInfoUtils) SaveDeviceInfoForDP(resourceName, deviceID string, dev
 	return nadutils.SaveDeviceInfoForDP(resourceName, deviceID, devInfo)
 }
 
-// extractMultusDeviceInfoAttrs resolves the Multus resourceName/deviceID tuple and reports eligibility.
-func extractMultusDeviceInfoAttrs(logger klog.Logger, attributes map[resourceapi.QualifiedName]resourceapi.DeviceAttribute) (string, string, bool) {
+// deviceInfoIdentity returns the resource name and device ID used to write and
+// clean up one Multus device-info file. Both are empty if the VF needs no file.
+func (s *Manager) deviceInfoIdentity(logger klog.Logger, attributes map[resourceapi.QualifiedName]resourceapi.DeviceAttribute) (string, string) {
+	if !consts.IsMultusMode(s.configurationMode) {
+		return "", ""
+	}
 	resourceName, hasResourceName := getStringDeviceAttribute(logger, attributes, consts.AttributeMultusResourceName)
 	deviceID, hasDeviceID := getStringDeviceAttribute(logger, attributes, consts.AttributeMultusDeviceID)
 
@@ -42,13 +53,13 @@ func extractMultusDeviceInfoAttrs(logger klog.Logger, attributes map[resourceapi
 		logger.V(2).Info("Device-info eligibility check: one or more required Multus attributes are missing or invalid, therefore DP-compatible device-info generation will be skipped for this allocation result",
 			"hasResourceName", hasResourceName,
 			"hasDeviceID", hasDeviceID)
-		return "", "", false
+		return "", ""
 	}
 
 	logger.V(3).Info("Device-info eligibility check: all required Multus attributes are present and valid, therefore DP-compatible device-info generation is enabled for this allocation result",
 		"resourceName", resourceName,
 		"deviceID", deviceID)
-	return resourceName, deviceID, true
+	return resourceName, deviceID
 }
 
 // getStringDeviceAttribute reads a required string attribute and logs once when unavailable.
@@ -106,9 +117,20 @@ func (s *Manager) saveDeviceInfoForPreparedDevice(preparedDevice *drasriovtypes.
 		},
 	}
 
-	rdmaDevices := host.GetHelpers().GetRDMADevicesForPCI(preparedDevice.PciAddress)
-	if len(rdmaDevices) > 0 {
-		devInfo.Pci.RdmaDevice = strings.Join(rdmaDevices, ",")
+	if preparedDevice.ReservedRDMADevice != nil {
+		devInfo.Pci.RdmaDevice = *preparedDevice.ReservedRDMADevice
+		existing, err := s.getDeviceInfoStore().LoadDeviceInfoFromDP(preparedDevice.MultusResourceName, preparedDevice.MultusDeviceID)
+		if err == nil && reflect.DeepEqual(existing, devInfo) {
+			return nil
+		}
+		// A missing or interrupted file can be rebuilt from the reservation.
+		var syntax *json.SyntaxError
+		var invalidType *json.UnmarshalTypeError
+		if err != nil && !errors.Is(err, os.ErrNotExist) && !errors.As(err, &syntax) && !errors.As(err, &invalidType) {
+			return fmt.Errorf("read device-info for VF %s: %w", preparedDevice.PciAddress, err)
+		}
+	} else {
+		devInfo.Pci.RdmaDevice = strings.Join(host.GetHelpers().GetRDMADevicesForPCI(preparedDevice.PciAddress), ",")
 	}
 
 	if err := s.getDeviceInfoStore().CleanDeviceInfoForDP(preparedDevice.MultusResourceName, preparedDevice.MultusDeviceID); err != nil {
@@ -161,24 +183,4 @@ func (s *Manager) getDeviceInfoStore() DeviceInfoStore {
 		return s.deviceInfoStore
 	}
 	return NewDeviceInfoStore()
-}
-
-// syncDeviceInfoFilesForPreparedDevicesIfNeeded writes device-info files only when MULTUS mode is enabled.
-func (s *Manager) syncDeviceInfoFilesForPreparedDevicesIfNeeded(ctx context.Context, preparedDevices drasriovtypes.PreparedDevices) error {
-	if !consts.IsMultusMode(s.configurationMode) {
-		klog.FromContext(ctx).V(4).Info("Skipping device-info file write because configuration mode is not MULTUS",
-			"configurationMode", s.configurationMode)
-		return nil
-	}
-	return s.syncDeviceInfoFilesForPreparedDevices(ctx, preparedDevices)
-}
-
-// cleanDeviceInfoFilesForPreparedDevicesIfNeeded removes device-info files only when MULTUS mode is enabled.
-func (s *Manager) cleanDeviceInfoFilesForPreparedDevicesIfNeeded(ctx context.Context, preparedDevices drasriovtypes.PreparedDevices) error {
-	if !consts.IsMultusMode(s.configurationMode) {
-		klog.FromContext(ctx).V(4).Info("Skipping device-info file cleanup because configuration mode is not MULTUS",
-			"configurationMode", s.configurationMode)
-		return nil
-	}
-	return s.cleanDeviceInfoFilesForPreparedDevices(ctx, preparedDevices)
 }

@@ -3,13 +3,19 @@ package devicestate
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"sync"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	bolt "go.etcd.io/bbolt"
 	"go.uber.org/mock/gomock"
+	cdiapi "tags.cncf.io/container-device-interface/pkg/cdi"
+	cdispec "tags.cncf.io/container-device-interface/specs-go"
 
 	resourceapi "k8s.io/api/resource/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -17,6 +23,7 @@ import (
 	k8stypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
+	"k8s.io/dynamic-resource-allocation/kubeletplugin"
 	"k8s.io/utils/ptr"
 	crclient "sigs.k8s.io/controller-runtime/pkg/client"
 	crfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -29,8 +36,24 @@ import (
 	"github.com/k8snetworkplumbingwg/dra-driver-sriov/pkg/flags"
 	"github.com/k8snetworkplumbingwg/dra-driver-sriov/pkg/host"
 	mock_host "github.com/k8snetworkplumbingwg/dra-driver-sriov/pkg/host/mock"
+	"github.com/k8snetworkplumbingwg/dra-driver-sriov/pkg/preparedstate"
 	drasriovtypes "github.com/k8snetworkplumbingwg/dra-driver-sriov/pkg/types"
 )
+
+var testReservationIdentity = preparedstate.ReservationIdentity{NodeName: "node", AttachmentOwner: preparedstate.OwnerNRI, Fingerprint: "test-allocation"}
+
+func newTestPreparedStore(path string) *preparedstate.Store {
+	db, err := bolt.Open(path, 0600, nil)
+	Expect(err).NotTo(HaveOccurred())
+	Expect(db.Update(func(tx *bolt.Tx) error {
+		_, err := tx.CreateBucket([]byte("claims"))
+		return err
+	})).To(Succeed())
+	Expect(db.Close()).To(Succeed())
+	store, err := preparedstate.Open(path)
+	Expect(err).NotTo(HaveOccurred())
+	return store
+}
 
 func newTestManagerWithK8sClient(objects ...crclient.Object) *Manager {
 	scheme := runtime.NewScheme()
@@ -49,13 +72,28 @@ func newTestManagerWithK8sClient(objects ...crclient.Object) *Manager {
 	}
 }
 
-// applyTestDeviceConfig runs the plan and apply steps for tests of one VF.
-func applyTestDeviceConfig(ctx context.Context, manager *Manager, ifNameIndex *int, claim *resourceapi.ResourceClaim, config *configapi.VfConfig, result *resourceapi.DeviceRequestAllocationResult) (*drasriovtypes.PreparedDevice, error) {
-	plan, err := manager.planDevicePreparation(ctx, claim.Namespace, config, *result, manager.allocatable)
-	if err != nil {
-		return nil, err
-	}
-	return manager.applyConfigOnDevice(ctx, ifNameIndex, claim, plan, true)
+// resolveTestVF exercises network selection and CDI generation for a single allocation.
+func resolveTestVF(ctx context.Context, m *Manager, claim *resourceapi.ResourceClaim, cfg *configapi.VfConfig, result resourceapi.DeviceRequestAllocationResult) *drasriovtypes.PreparedDevice {
+	GinkgoHelper()
+	result.Driver = consts.DriverName
+	cfg.TypeMeta = configapi.DefaultVfConfig().TypeMeta
+	raw, err := json.Marshal(cfg)
+	Expect(err).NotTo(HaveOccurred())
+	claim.UID = "claim"
+	claim.Status.Allocation = &resourceapi.AllocationResult{Devices: resourceapi.DeviceAllocationResult{
+		Results: []resourceapi.DeviceRequestAllocationResult{result},
+		Config: []resourceapi.DeviceAllocationConfiguration{{
+			Source: resourceapi.AllocationConfigSourceClass,
+			DeviceConfiguration: resourceapi.DeviceConfiguration{Opaque: &resourceapi.OpaqueDeviceConfiguration{
+				Driver: consts.DriverName, Parameters: runtime.RawExtension{Raw: raw},
+			}},
+		}},
+	}}
+	devices, err := m.resolveReservation(ctx, claim)
+	Expect(err).NotTo(HaveOccurred())
+	Expect(devices).To(HaveLen(1))
+	Expect(m.writeClaimSpec(ctx, &preparedstate.ClaimRecord{ClaimUID: claim.UID, Devices: devices})).To(Succeed())
+	return devices[0]
 }
 
 var _ = Describe("Manager", Serial, func() {
@@ -78,6 +116,909 @@ var _ = Describe("Manager", Serial, func() {
 		// Restore original helpers
 		host.Helpers = origHelpers
 		mockCtrl.Finish()
+	})
+
+	It("imports a Multus checkpoint with its saved RDMA device and verifies the live claim", func(ctx SpecContext) {
+		const pci = "0000:01:00.1"
+		dir := GinkgoT().TempDir()
+		claim := &resourceapi.ResourceClaim{ObjectMeta: metav1.ObjectMeta{Name: "net", Namespace: "default", UID: "claim"}, Status: resourceapi.ResourceClaimStatus{
+			ReservedFor: []resourceapi.ResourceClaimConsumerReference{{UID: "pod"}},
+			Allocation:  &resourceapi.AllocationResult{Devices: resourceapi.DeviceAllocationResult{Results: []resourceapi.DeviceRequestAllocationResult{{Driver: consts.DriverName, Device: "vf", Request: "net", Pool: "node"}}}},
+		}}
+		info := &fakeDeviceInfoUtils{existing: &netattdefv1.DeviceInfo{Pci: &netattdefv1.PciDevice{PciAddress: pci, RdmaDevice: "mlx5_0"}}}
+		m := &Manager{nodeName: "node", configurationMode: string(consts.ConfigurationModeMultus), k8sClient: flags.ClientSets{Interface: k8sfake.NewSimpleClientset(claim)}, deviceInfoStore: info, allocatable: drasriovtypes.AllocatableDevices{"vf": {Attributes: map[resourceapi.QualifiedName]resourceapi.DeviceAttribute{consts.AttributePciAddress: {StringValue: new(pci)}}}}}
+		var err error
+		m.cdi, err = cdi.NewHandler(GinkgoT().TempDir())
+		Expect(err).NotTo(HaveOccurred())
+		owner := kubeletplugin.NamespacedObject{UID: claim.UID, NamespacedName: crclient.ObjectKeyFromObject(claim)}
+		vf := &drasriovtypes.PreparedDevice{PodUID: "pod", ClaimNamespacedName: owner, PciAddress: pci, Device: m.kubeletDevice(claim.Status.Allocation.Devices.Results[0], claim.UID, "pod"), Config: configapi.DefaultVfConfig(), ContainerEdits: &cdiapi.ContainerEdits{ContainerEdits: &cdispec.ContainerEdits{Env: []string{"VF=1"}}}, MultusDeviceID: "vf-one", MultusResourceName: "example.com/net"}
+		cp := drasriovtypes.NewCheckpointForTest()
+		cp.V1.PreparedClaimsByPodUID["pod"] = drasriovtypes.PreparedDevicesByClaimID{claim.UID: {vf}}
+		migration := preparedstate.Migration{Adopt: func(s *preparedstate.Store, owner kubeletplugin.NamespacedObject, pod k8stypes.UID, devices drasriovtypes.PreparedDevices) error {
+			return m.AdoptCheckpointClaim(ctx, s, owner, pod, devices)
+		}}
+		path := filepath.Join(dir, consts.DriverPluginCheckpointFile)
+		write := func() {
+			data, err := drasriovtypes.MarshalCheckpointForTest(cp)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(os.WriteFile(path, data, 0600)).To(Succeed())
+		}
+		mockHost.EXPECT().GetDriverByBusAndDevice(pci).Return("iavf", nil).Times(3)
+		vf.Device.PoolName = "other"
+		write()
+		source, err := os.ReadFile(path)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(preparedstate.OpenNodeState(dir, migration)).Error().To(MatchError(ContainSubstring("differs")))
+		Expect(os.ReadFile(path)).To(Equal(source))
+		vf.Device.PoolName = "node"
+		vf.OriginalDriver = "mlx5_core"
+		write()
+		source, err = os.ReadFile(path)
+		Expect(err).NotTo(HaveOccurred())
+		_, err = preparedstate.OpenNodeState(dir, migration)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(And(ContainSubstring("default/net"), ContainSubstring(pci),
+			ContainSubstring(`observed driver "iavf"`), ContainSubstring(`original "mlx5_core"`)))
+		Expect(os.ReadFile(path)).To(Equal(source))
+		Expect(os.Stat(filepath.Join(dir, "prepared-state.db"))).Error().To(MatchError(os.ErrNotExist))
+		vf.OriginalDriver = ""
+		write()
+		node, err := preparedstate.OpenNodeState(dir, migration)
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(node.Close)
+		rec, err := node.Store.Get(claim.UID)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(rec.Identity.AttachmentOwner).To(Equal(preparedstate.OwnerMultus))
+		Expect(rec.Devices[0].ReservedRDMADevice).To(Equal(new("mlx5_0")))
+		Expect(rec.Devices[0].OriginalDriver).To(Equal("iavf"))
+		Expect(info.saveCalls).To(BeEmpty())
+	})
+	It("adopts a legacy VF that was unbound before a driver request and unbinds it on teardown", func() {
+		m := &Manager{nodeName: "node"}
+		newVF := func() *drasriovtypes.PreparedDevice {
+			vf := &drasriovtypes.PreparedDevice{
+				PciAddress:     "0000:01:00.1",
+				Config:         &configapi.VfConfig{Driver: "vfio-pci"},
+				ContainerEdits: &cdiapi.ContainerEdits{ContainerEdits: &cdispec.ContainerEdits{}},
+			}
+			vf.Device.PoolName = m.nodeName
+			vf.Device.CdiDeviceIds = []string{"vf-one"}
+			return vf
+		}
+		vf, observed := newVF(), newVF()
+		observed.OriginalDriver = "iavf"
+		Expect(m.verifyCheckpointDevice(newVF(), observed)).To(MatchError(ContainSubstring("cannot verify binding")))
+
+		observed.OriginalDriver = "vfio-pci"
+		Expect(m.verifyCheckpointDevice(vf, observed)).To(Succeed())
+		Expect(vf.OriginalDriverInspected).To(BeTrue())
+		Expect(vf.OriginalDriver).To(BeEmpty())
+		mockHost.EXPECT().RestoreDeviceDriver(vf.PciAddress, "")
+		Expect(restoreBindings(&preparedstate.ClaimRecord{Devices: drasriovtypes.PreparedDevices{vf}}, nil)).To(Succeed())
+	})
+
+	It("reserves the whole claim only after all original bindings are inspected", func() {
+		path := filepath.Join(GinkgoT().TempDir(), "prepared-state.db")
+		store := newTestPreparedStore(path)
+		DeferCleanup(store.Close)
+
+		claim := &resourceapi.ResourceClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: "claim", Namespace: "default", UID: "claim-a"},
+			Status: resourceapi.ResourceClaimStatus{
+				ReservedFor: []resourceapi.ResourceClaimConsumerReference{{UID: "pod"}},
+				Allocation: &resourceapi.AllocationResult{Devices: resourceapi.DeviceAllocationResult{
+					Results: []resourceapi.DeviceRequestAllocationResult{
+						{Driver: consts.DriverName, Device: "vf1", Request: "net", Pool: "node"},
+						{Driver: consts.DriverName, Device: "vf2", Request: "net", Pool: "node"},
+					},
+				}},
+			},
+		}
+		m := &Manager{nodeName: "node", configurationMode: string(consts.ConfigurationModeMultus), allocatable: drasriovtypes.AllocatableDevices{
+			"vf1": {Attributes: map[resourceapi.QualifiedName]resourceapi.DeviceAttribute{
+				consts.AttributePciAddress:         {StringValue: new("0000:01:00.1")},
+				consts.AttributeMultusResourceName: {StringValue: new("example.com/net")},
+				consts.AttributeMultusDeviceID:     {StringValue: new("vf-one")},
+				consts.AttributeRDMACapable:        {BoolValue: new(true)},
+			}},
+			"vf2": {Attributes: map[resourceapi.QualifiedName]resourceapi.DeviceAttribute{
+				consts.AttributePciAddress:         {StringValue: new("0000:01:00.2")},
+				consts.AttributeMultusResourceName: {StringValue: new("example.com/net")},
+			}},
+		}}
+		mockHost.EXPECT().GetDriverByBusAndDevice("0000:01:00.1").Return("iavf", nil).Times(2)
+		mockHost.EXPECT().GetDriverByBusAndDevice("0000:01:00.2").Return("", os.ErrNotExist)
+		Expect(m.InspectAndReserveClaim(context.Background(), store, claim)).To(MatchError(os.ErrNotExist))
+		_, err := store.Get(claim.UID)
+		Expect(err).To(MatchError(preparedstate.ErrClaimNotFound))
+
+		mockHost.EXPECT().GetDriverByBusAndDevice("0000:01:00.2").Return("", nil)
+		Expect(m.InspectAndReserveClaim(context.Background(), store, claim)).To(Succeed())
+		saved, err := store.Get(claim.UID)
+		Expect(err).NotTo(HaveOccurred())
+		reordered := claim.DeepCopy()
+		results := reordered.Status.Allocation.Devices.Results
+		results[0], results[1] = results[1], results[0]
+		mockHost.EXPECT().GetDriverByBusAndDevice("0000:01:00.1").Return("iavf", nil)
+		mockHost.EXPECT().GetDriverByBusAndDevice("0000:01:00.2").Return("", nil)
+		planned, err := m.resolveReservation(context.Background(), reordered)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(m.reservationIdentity(reordered, planned)).To(Equal(saved.Identity))
+		reordered.Spec.Devices.Requests = []resourceapi.DeviceRequest{{Name: "net", Exactly: &resourceapi.ExactDeviceRequest{DeviceClassName: "different-class"}}}
+		Expect(m.reservationIdentity(reordered, planned)).NotTo(Equal(saved.Identity))
+
+		Expect(store.Close()).To(Succeed())
+		reopened, err := preparedstate.Open(path)
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(reopened.Close)
+		record, err := reopened.Get(claim.UID)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(record.Phase).To(Equal(preparedstate.Preparing))
+		Expect(record.Devices).To(HaveLen(2))
+		for _, device := range record.Devices {
+			Expect(device.Device.CdiDeviceIds).To(Equal([]string{
+				consts.DriverName + "/vf=claim-a-" + device.Device.DeviceName,
+				consts.DriverName + "/vf=pod",
+			}))
+		}
+		Expect(record.Devices[0].DeviceAttributes[consts.AttributeRDMACapable].BoolValue).To(Equal(new(true)))
+		Expect(record.Devices[1].DeviceAttributes).NotTo(HaveKey(consts.AttributeRDMACapable))
+		Expect(record.Devices[0].MultusResourceName).To(Equal("example.com/net"))
+		Expect(record.Devices[0].MultusDeviceID).To(Equal("vf-one"))
+		Expect(record.Devices[1].MultusResourceName).To(BeEmpty())
+		Expect(record.Devices[1].MultusDeviceID).To(BeEmpty())
+		for i, want := range []string{"iavf", ""} {
+			driver, known := record.Devices[i].OriginalBinding()
+			Expect(known).To(BeTrue())
+			Expect(driver).To(Equal(want))
+		}
+	})
+
+	const vfioAddr = "0000:01:00.1"
+	reserveVFIO := func(ctx context.Context, store *preparedstate.Store) (*Manager, *resourceapi.ResourceClaim, *preparedstate.ClaimRecord) {
+		const addr = vfioAddr
+		handler, err := cdi.NewHandler(GinkgoT().TempDir())
+		Expect(err).NotTo(HaveOccurred())
+		m := &Manager{nodeName: "node", configurationMode: string(consts.ConfigurationModeMultus),
+			cdi: handler,
+			allocatable: drasriovtypes.AllocatableDevices{"vf": {Attributes: map[resourceapi.QualifiedName]resourceapi.DeviceAttribute{
+				consts.AttributePciAddress: {StringValue: new(addr)},
+			}}},
+		}
+		claim := &resourceapi.ResourceClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: "claim", Namespace: "default", UID: "claim-a"},
+			Status: resourceapi.ResourceClaimStatus{
+				ReservedFor: []resourceapi.ResourceClaimConsumerReference{{UID: "pod"}},
+				Allocation: &resourceapi.AllocationResult{Devices: resourceapi.DeviceAllocationResult{
+					Results: []resourceapi.DeviceRequestAllocationResult{{Driver: consts.DriverName, Device: "vf", Request: "net"}},
+					Config: []resourceapi.DeviceAllocationConfiguration{{Source: resourceapi.AllocationConfigSourceClass,
+						DeviceConfiguration: resourceapi.DeviceConfiguration{Opaque: &resourceapi.OpaqueDeviceConfiguration{
+							Driver: consts.DriverName, Parameters: runtime.RawExtension{Raw: []byte(`{"apiVersion":"sriovnetwork.k8snetworkplumbingwg.io/v1alpha1","kind":"VfConfig","driver":"vfio-pci"}`)},
+						}},
+					}},
+				}},
+			},
+		}
+		mockHost.EXPECT().GetDriverByBusAndDevice(addr).Return("iavf", nil)
+		Expect(m.InspectAndReserveClaim(ctx, store, claim)).To(Succeed())
+		record, err := store.Get(claim.UID)
+		Expect(err).NotTo(HaveOccurred())
+		return m, claim, record
+	}
+
+	// Simulate a previous boot or a missing boot marker.
+	openPreparedVFIO := func(ctx context.Context, boot string) (*Manager, *preparedstate.Store, *resourceapi.ResourceClaim, *preparedstate.ClaimRecord) {
+		path := filepath.Join(GinkgoT().TempDir(), "prepared-state.db")
+		store := newTestPreparedStore(path)
+		m, claim, record := reserveVFIO(ctx, store)
+		mockHost.EXPECT().BindDeviceDriver(vfioAddr, record.Devices[0].Config).Return("iavf", nil)
+		mockHost.EXPECT().GetVFIODeviceFile(vfioAddr).Return("/dev/vfio/7", "/dev/vfio/7", nil)
+		Expect(m.PrepareReservedClaim(ctx, store, record.Snapshot())).To(Succeed())
+		prepared, err := store.Get(claim.UID)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(prepared.PreparedBootID).To(Equal(store.BootID()))
+		Expect(store.Close()).To(Succeed())
+		prepared.PreparedBootID = boot
+		data, err := json.Marshal(prepared)
+		Expect(err).NotTo(HaveOccurred())
+		db, err := bolt.Open(path, 0600, nil)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(db.Update(func(tx *bolt.Tx) error {
+			return tx.Bucket([]byte("claims")).Put([]byte(claim.UID), data)
+		})).To(Succeed())
+		Expect(db.Close()).To(Succeed())
+		store, err = preparedstate.Open(path)
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(store.Close)
+		prepared, err = store.Get(claim.UID)
+		Expect(err).NotTo(HaveOccurred())
+		return m, store, claim, prepared
+	}
+
+	It("reapplies VFIO after reboot and retries artifact creation without rebinding", func(ctx SpecContext) {
+		m, store, claim, record := openPreparedVFIO(ctx, "previous-boot")
+		cfg := record.Devices[0].Config
+		mockHost.EXPECT().GetDriverByBusAndDevice(vfioAddr).Return("iavf", nil)
+		bindErr := errors.New("interrupted bind")
+		mockHost.EXPECT().BindDeviceDriver(vfioAddr, cfg).Return("iavf", bindErr)
+		Expect(m.ResumeReservation(ctx, store, claim, record)).To(MatchError(bindErr))
+		Expect(store.Get(claim.UID)).To(Equal(record))
+
+		mockHost.EXPECT().GetDriverByBusAndDevice(vfioAddr).Return("", nil)
+		mockHost.EXPECT().BindDeviceDriver(vfioAddr, cfg).Return("", nil)
+		mockHost.EXPECT().GetDriverByBusAndDevice(vfioAddr).Return("vfio-pci", nil)
+		fileErr := errors.New("VFIO node not ready")
+		mockHost.EXPECT().GetVFIODeviceFile(vfioAddr).Return("", "", fileErr)
+		Expect(m.ResumeReservation(ctx, store, claim, record)).To(MatchError(fileErr))
+		Expect(store.Get(claim.UID)).To(Equal(record))
+
+		mockHost.EXPECT().GetDriverByBusAndDevice(vfioAddr).Return("vfio-pci", nil)
+		mockHost.EXPECT().GetVFIODeviceFile(vfioAddr).Return("/dev/vfio/9", "/dev/vfio/9", nil)
+		Expect(m.ResumeReservation(ctx, store, claim, record)).To(Succeed())
+		current, err := store.Get(claim.UID)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(current.PreparedBootID).To(Equal(store.BootID()))
+		Expect(current.Phase).To(Equal(preparedstate.Prepared))
+		Expect(current.Devices[0].OriginalDriver).To(Equal("iavf"))
+		Expect(current.Devices[0].ContainerEdits.DeviceNodes[0].Path).To(Equal("/dev/vfio/9"))
+		Expect(current.PendingPublications).To(Equal(record.PendingPublications))
+		Expect(store.RefreshPrepared(record)).To(MatchError(preparedstate.ErrStalePreparation))
+
+		mockHost.EXPECT().GetDriverByBusAndDevice(vfioAddr).Return("iavf", nil)
+		Expect(m.ResumeReservation(ctx, store, claim, current)).To(MatchError(ContainSubstring("no longer matches the binding")))
+	})
+
+	It("does not replace an unrelated driver after reboot", func(ctx SpecContext) {
+		m, store, claim, record := openPreparedVFIO(ctx, "previous-boot")
+		mockHost.EXPECT().GetDriverByBusAndDevice(vfioAddr).Return("igb_uio", nil)
+		Expect(m.ResumeReservation(ctx, store, claim, record)).To(MatchError(ContainSubstring("no longer matches the binding")))
+		Expect(store.Get(claim.UID)).To(Equal(record))
+	})
+
+	It("rejects a prepared claim without a boot ID", func(ctx SpecContext) {
+		m, store, claim, record := openPreparedVFIO(ctx, "")
+		Expect(m.ResumeReservation(ctx, store, claim, record)).To(MatchError(ContainSubstring("missing its boot ID")))
+		Expect(store.Get(claim.UID)).To(Equal(record))
+	})
+
+	DescribeTable("recovers an unbound VF after a failed bind", func(ctx SpecContext, retryPrepare bool) {
+		const addr = vfioAddr
+		store := newTestPreparedStore(filepath.Join(GinkgoT().TempDir(), "prepared-state.db"))
+		DeferCleanup(store.Close)
+		m, claim, record := reserveVFIO(ctx, store)
+		cfg := record.Devices[0].Config
+		Expect(cfg.Driver).To(Equal("vfio-pci"))
+		bindErr := errors.New("bind failed after unbind")
+		mockHost.EXPECT().BindDeviceDriver(addr, cfg).Return("iavf", bindErr)
+		Expect(m.PrepareReservedClaim(ctx, store, record.Snapshot())).To(MatchError(bindErr))
+
+		mockHost.EXPECT().GetDriverByBusAndDevice(addr).Return("", nil)
+		if retryPrepare {
+			mockHost.EXPECT().BindDeviceDriver(addr, cfg).Return("", nil)
+			mockHost.EXPECT().GetVFIODeviceFile(addr).Return("/dev/vfio/7", "/dev/vfio/7", nil)
+			Expect(m.ResumeReservation(ctx, store, claim, record)).To(Succeed())
+			prepared, err := store.Get(claim.UID)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(prepared.Phase).To(Equal(preparedstate.Prepared))
+			mockHost.EXPECT().GetDriverByBusAndDevice(addr).Return("", nil)
+			Expect(m.ResumeReservation(ctx, store, claim, prepared)).To(MatchError(ContainSubstring("no longer matches the binding")))
+
+			return
+		}
+		Expect(store.BeginUnprepare(record.Snapshot())).To(Succeed())
+		teardown, err := store.Get(claim.UID)
+		Expect(err).NotTo(HaveOccurred())
+		mockHost.EXPECT().RestoreDeviceDriver(addr, "iavf").Return(nil)
+		Expect(m.ResumeTeardown(ctx, store, teardown)).To(Succeed())
+	}, Entry("retries prepare and enforces the prepared binding", true),
+		Entry("restores the original driver during teardown", false))
+
+	It("reserves the standalone CNI configuration resolved for the allocated VF", func() {
+		ctx := context.Background()
+		const addr = "0000:01:00.1"
+		nad := &netattdefv1.NetworkAttachmentDefinition{
+			ObjectMeta: metav1.ObjectMeta{Name: "net", Namespace: "default"},
+			Spec:       netattdefv1.NetworkAttachmentDefinitionSpec{Config: "null"},
+		}
+		m := newTestManagerWithK8sClient(nad)
+		m.nodeName = "node"
+		m.defaultInterfacePrefix = "net"
+		m.allocatable = drasriovtypes.AllocatableDevices{"vf1": {Attributes: map[resourceapi.QualifiedName]resourceapi.DeviceAttribute{
+			consts.AttributePciAddress: {StringValue: new(addr)},
+		}}}
+		claim := &resourceapi.ResourceClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: "claim", Namespace: "default", UID: "claim-a"},
+			Status: resourceapi.ResourceClaimStatus{
+				ReservedFor: []resourceapi.ResourceClaimConsumerReference{{UID: "pod"}},
+				Allocation: &resourceapi.AllocationResult{Devices: resourceapi.DeviceAllocationResult{
+					Results: []resourceapi.DeviceRequestAllocationResult{{Driver: consts.DriverName, Device: "vf1", Request: "net"}},
+					Config: []resourceapi.DeviceAllocationConfiguration{{Source: resourceapi.AllocationConfigSourceClass,
+						DeviceConfiguration: resourceapi.DeviceConfiguration{Opaque: &resourceapi.OpaqueDeviceConfiguration{
+							Driver: consts.DriverName, Parameters: runtime.RawExtension{Raw: []byte(`{"apiVersion":"sriovnetwork.k8snetworkplumbingwg.io/v1alpha1","kind":"VfConfig","netAttachDefName":"net"}`)},
+						}},
+					}},
+				}},
+			},
+		}
+		path := filepath.Join(GinkgoT().TempDir(), "prepared-state.db")
+		store := newTestPreparedStore(path)
+		DeferCleanup(store.Close)
+		sibling := kubeletplugin.NamespacedObject{UID: "claim-b", NamespacedName: k8stypes.NamespacedName{Name: "sibling", Namespace: "default"}}
+		Expect(store.Reserve(testReservationIdentity, sibling, "pod", drasriovtypes.PreparedDevices{{PciAddress: "0000:01:00.2", IfName: "net0"}})).To(Succeed())
+		mockHost.EXPECT().GetDriverByBusAndDevice(addr).Return("iavf", nil).Times(2)
+		Expect(m.InspectAndReserveClaim(ctx, store, claim)).To(MatchError(ContainSubstring("got null")))
+		_, err := store.Get(claim.UID)
+		Expect(err).To(MatchError(preparedstate.ErrClaimNotFound))
+		Expect(m.k8sClient.Get(ctx, crclient.ObjectKeyFromObject(nad), nad)).To(Succeed())
+		nad.Spec.Config = `{"type":"sriov","vlan":101}`
+		Expect(m.k8sClient.Update(ctx, nad)).To(Succeed())
+		Expect(m.InspectAndReserveClaim(ctx, store, claim)).To(Succeed())
+		reserved, err := store.Get(claim.UID)
+		Expect(err).NotTo(HaveOccurred())
+		otherNode := *reserved
+		otherNode.Identity.NodeName = "other-node"
+		mockHost.EXPECT().GetDriverByBusAndDevice(addr).Return("iavf", nil)
+		Expect(m.ResumeReservation(ctx, store, claim, &otherNode)).To(MatchError(ContainSubstring("different node or network owner")))
+
+		nad.Spec.Config = `{"vlan": 102,"type":"sriov"}`
+		Expect(m.k8sClient.Update(ctx, nad)).To(Succeed())
+		mockHost.EXPECT().GetDriverByBusAndDevice(addr).Return("iavf", nil)
+		err = m.ResumeReservation(ctx, store, claim, reserved)
+		Expect(err).To(MatchError(ContainSubstring("cannot resume prepare")))
+		Expect(err.Error()).To(ContainSubstring("NAD or policy"))
+		Expect(err.Error()).To(ContainSubstring("restore the original configuration"))
+		Expect(err.Error()).To(ContainSubstring("recreate the pod"))
+		Expect(store.Get(claim.UID)).To(Equal(reserved))
+
+		nad.Spec.Config = `{"type":"sriov","vlan":101}`
+		Expect(m.k8sClient.Update(ctx, nad)).To(Succeed())
+		m.cdi, err = cdi.NewHandler(GinkgoT().TempDir())
+		Expect(err).NotTo(HaveOccurred())
+		mockHost.EXPECT().GetDriverByBusAndDevice(addr).Return("iavf", nil)
+		Expect(m.ResumeReservation(ctx, store, claim, reserved)).To(Succeed())
+		Expect(store.Close()).To(Succeed())
+		Expect(m.k8sClient.Delete(ctx, nad)).To(Succeed())
+
+		reopened, err := preparedstate.Open(path)
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(reopened.Close)
+		record, err := reopened.Get(claim.UID)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(record.Devices).To(HaveLen(1))
+		mockHost.EXPECT().GetDriverByBusAndDevice(addr).Return("iavf", nil)
+		Expect(m.ResumeReservation(ctx, reopened, claim, record)).To(Succeed())
+		Expect(record.Devices[0].IfName).To(Equal("net1"))
+		Expect(record.Devices[0].DeviceAttributes[consts.AttributeInterfaceName].StringValue).To(Equal(new("net1")))
+		Expect(record.Devices[0].NetAttachDefConfig).To(MatchJSON(`{"type":"sriov","vlan":101,"deviceID":"0000:01:00.1"}`))
+	})
+
+	It("keeps an explicit standalone interface name available for its VF", func() {
+		store := newTestPreparedStore(filepath.Join(GinkgoT().TempDir(), "prepared-state.db"))
+		DeferCleanup(store.Close)
+		m := &Manager{defaultInterfacePrefix: "net"}
+		claim := kubeletplugin.NamespacedObject{UID: "claim-a", NamespacedName: k8stypes.NamespacedName{Namespace: "default", Name: "first"}}
+		devices := drasriovtypes.PreparedDevices{
+			{PciAddress: "0000:01:00.1", DeviceAttributes: map[string]resourceapi.DeviceAttribute{}},
+			{PciAddress: "0000:01:00.2", IfName: "net0"},
+		}
+		Expect(m.reserveStandaloneDevices(store, testReservationIdentity, claim, "pod", devices)).To(Succeed())
+		record, err := store.Get(claim.UID)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(record.Devices[0].IfName).To(Equal("net1"))
+		Expect(record.Devices[1].IfName).To(Equal("net0"))
+
+		sibling := kubeletplugin.NamespacedObject{UID: "claim-b", NamespacedName: k8stypes.NamespacedName{Namespace: "default", Name: "second"}}
+		conflict := drasriovtypes.PreparedDevices{{PciAddress: "0000:01:00.3", IfName: "net0"}}
+		Expect(m.reserveStandaloneDevices(store, testReservationIdentity, sibling, "pod", conflict)).To(MatchError(ContainSubstring(`interface name "net0" is already reserved`)))
+		_, err = store.Get(sibling.UID)
+		Expect(err).To(MatchError(preparedstate.ErrClaimNotFound))
+	})
+
+	It("reserves distinct interface names for successive claims in the same pod", func() {
+		store := newTestPreparedStore(filepath.Join(GinkgoT().TempDir(), "prepared-state.db"))
+		DeferCleanup(store.Close)
+		manager := &Manager{defaultInterfacePrefix: "net"}
+		for i, name := range []string{"first", "second"} {
+			claim := kubeletplugin.NamespacedObject{
+				NamespacedName: k8stypes.NamespacedName{Namespace: "default", Name: name},
+				UID:            k8stypes.UID(name),
+			}
+			devices := drasriovtypes.PreparedDevices{{
+				PciAddress:       fmt.Sprintf("0000:01:00.%d", i),
+				DeviceAttributes: map[string]resourceapi.DeviceAttribute{},
+			}}
+			Expect(manager.reserveStandaloneDevices(store, testReservationIdentity, claim, "pod", devices)).To(Succeed())
+		}
+
+		claims, err := store.ClaimsForPod("pod")
+		Expect(err).NotTo(HaveOccurred())
+		var names []string
+		for _, claim := range claims {
+			Expect(claim.Devices).To(HaveLen(1))
+			names = append(names, claim.Devices[0].IfName)
+		}
+		Expect(names).To(ConsistOf("net0", "net1"))
+	})
+
+	newReservationManager := func(dir string, files *fakeDeviceInfoUtils) *Manager {
+		handler, err := cdi.NewHandler(dir)
+		Expect(err).NotTo(HaveOccurred())
+		return &Manager{cdi: handler, deviceInfoStore: files}
+	}
+
+	DescribeTable("checks host bindings during teardown only for requested driver changes", func(ctx SpecContext, present bool, requested string, removed bool) {
+		store := newTestPreparedStore(filepath.Join(GinkgoT().TempDir(), "prepared-state.db"))
+		DeferCleanup(store.Close)
+		manager := newReservationManager(GinkgoT().TempDir(), &fakeDeviceInfoUtils{})
+		claim := kubeletplugin.NamespacedObject{NamespacedName: k8stypes.NamespacedName{Namespace: "default", Name: "net"}, UID: "claim-a"}
+		const addr = "0000:01:00.1"
+		vf := &drasriovtypes.PreparedDevice{PciAddress: addr, OriginalDriver: "iavf", Config: &configapi.VfConfig{Driver: requested}}
+		vf.Device.DeviceName = "vf"
+		Expect(store.Reserve(testReservationIdentity, claim, "pod", drasriovtypes.PreparedDevices{vf})).To(Succeed())
+		record, err := store.Get(claim.UID)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(store.BeginUnprepare(record.Snapshot())).To(Succeed())
+		record, err = store.Get(claim.UID)
+		Expect(err).NotTo(HaveOccurred())
+
+		if present {
+			manager.allocatable = drasriovtypes.AllocatableDevices{"vf": {Attributes: map[resourceapi.QualifiedName]resourceapi.DeviceAttribute{
+				consts.AttributePciAddress: {StringValue: new(addr)},
+			}}}
+		}
+		if removed {
+			gone := fmt.Errorf("inspect PCI device %s: %w", addr, os.ErrNotExist)
+			mockHost.EXPECT().GetDriverByBusAndDevice(addr).Return("", gone)
+		} else {
+			mockHost.EXPECT().GetDriverByBusAndDevice(addr).Return("igb_uio", nil).AnyTimes()
+		}
+		err = manager.ResumeTeardown(ctx, store, record)
+		if requested == "" || removed {
+			Expect(err).NotTo(HaveOccurred())
+			Expect(store.Get(claim.UID)).Error().To(MatchError(preparedstate.ErrClaimNotFound))
+			return
+		}
+		if present {
+			Expect(err).To(MatchError(ContainSubstring("unexpected binding")))
+		} else {
+			Expect(err).To(MatchError(ContainSubstring("cannot confirm PCI identity")))
+		}
+		Expect(store.Get(claim.UID)).To(Equal(record))
+	},
+		Entry("releases a missing VF without a driver request", false, "", false),
+		Entry("releases a rebound VF without a driver request", true, "", false),
+		Entry("retains an unlisted VF requiring restoration", false, "vfio-pci", false),
+		Entry("retains an unexpectedly rebound VF requiring restoration", true, "vfio-pci", false),
+		Entry("releases a VF removed from the host despite a driver request", false, "vfio-pci", true),
+	)
+
+	It("retries a failed device-info write from the saved reservation after reopen", func() {
+		path := filepath.Join(GinkgoT().TempDir(), "prepared-state.db")
+		store := newTestPreparedStore(path)
+		DeferCleanup(store.Close)
+		claim := kubeletplugin.NamespacedObject{NamespacedName: k8stypes.NamespacedName{Namespace: "default", Name: "net"}, UID: "claim-a"}
+		const addr = "0000:01:00.1"
+		devices := drasriovtypes.PreparedDevices{
+			{PciAddress: addr, MultusResourceName: "example.com/net", MultusDeviceID: "vf-one"},
+			{PciAddress: "0000:01:00.2"},
+		}
+		for i, vf := range devices {
+			vf.Config = &configapi.VfConfig{}
+			vf.Device.DeviceName = fmt.Sprintf("vf-%d", i)
+			vf.DeviceAttributes = map[string]resourceapi.DeviceAttribute{consts.AttributePciAddress: {StringValue: &vf.PciAddress}}
+		}
+		Expect(store.Reserve(testReservationIdentity, claim, "pod-a", devices)).To(Succeed())
+		record, err := store.Get(claim.UID)
+		Expect(err).NotTo(HaveOccurred())
+		saveErr := errors.New("device-info write failed")
+		files := &fakeDeviceInfoUtils{saveErrs: []error{saveErr}}
+		manager := newReservationManager(GinkgoT().TempDir(), files)
+		write := func(snapshot preparedstate.ClaimSnapshot) error {
+			return manager.FinishReservedPrepare(context.Background(), store, snapshot)
+		}
+		mockHost.EXPECT().GetRDMADevicesForPCI(addr).Return(nil).Times(2)
+		Expect(write(record.Snapshot())).To(MatchError(saveErr))
+		Expect(store.Close()).To(Succeed())
+		store, err = preparedstate.Open(path)
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(store.Close)
+		Expect(store.Get(claim.UID)).To(Equal(record))
+		Expect(write(record.Snapshot())).To(Succeed())
+		prepared, err := store.Get(claim.UID)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(prepared.Phase).To(Equal(preparedstate.Prepared))
+
+		Expect(store.BeginUnprepare(prepared.Snapshot())).To(Succeed())
+		Expect(write(record.Snapshot())).To(MatchError(preparedstate.ErrStalePreparation))
+		current, err := store.Get(claim.UID)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(write(current.Snapshot())).To(HaveOccurred())
+		Expect(files.cleanCalls).To(HaveLen(2))
+		Expect(files.saveCalls).To(HaveLen(2))
+		for _, call := range files.saveCalls {
+			Expect(call.resourceName).To(Equal("example.com/net"))
+			Expect(call.deviceID).To(Equal("vf-one"))
+			Expect(call.devInfo.Pci.PciAddress).To(Equal(addr))
+		}
+	})
+
+	It("retains the reservation and retries partial device-info cleanup after reopen", func() {
+		path := filepath.Join(GinkgoT().TempDir(), "prepared-state.db")
+		store := newTestPreparedStore(path)
+		DeferCleanup(store.Close)
+		claim := kubeletplugin.NamespacedObject{NamespacedName: k8stypes.NamespacedName{Namespace: "default", Name: "net"}, UID: "claim-a"}
+		const resource = "example.com/net"
+		devices := drasriovtypes.PreparedDevices{
+			{Config: &configapi.VfConfig{}, PciAddress: "0000:01:00.1", MultusResourceName: resource, MultusDeviceID: "vf-one"},
+			{Config: &configapi.VfConfig{}, PciAddress: "0000:01:00.2", MultusResourceName: resource, MultusDeviceID: "vf-two"},
+			{Config: &configapi.VfConfig{}, PciAddress: "0000:01:00.3"},
+		}
+		Expect(store.Reserve(testReservationIdentity, claim, "pod-a", devices)).To(Succeed())
+		cleanErr := errors.New("remove failed")
+		files := &fakeDeviceInfoUtils{cleanErrs: []error{nil, cleanErr}}
+		manager := newReservationManager(GinkgoT().TempDir(), files)
+		clean := func(record *preparedstate.ClaimRecord) error {
+			return manager.FinishReservedUnprepare(context.Background(), store, record.Snapshot())
+		}
+		preparing, err := store.Get(claim.UID)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(clean(preparing)).To(HaveOccurred())
+		Expect(store.BeginUnprepare(preparing.Snapshot())).To(Succeed())
+		Expect(clean(preparing)).To(MatchError(preparedstate.ErrStalePreparation))
+		Expect(files.cleanCalls).To(BeEmpty())
+
+		teardown, err := store.Get(claim.UID)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(clean(teardown)).To(MatchError(cleanErr))
+		Expect(store.Close()).To(Succeed())
+		store, err = preparedstate.Open(path)
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(store.Close)
+		other := kubeletplugin.NamespacedObject{NamespacedName: k8stypes.NamespacedName{Namespace: "default", Name: "other"}, UID: "claim-b"}
+		Expect(store.Reserve(testReservationIdentity, other, "pod-b", devices)).To(MatchError(preparedstate.ErrDeviceInUse))
+		Expect(store.Get(claim.UID)).To(Equal(teardown))
+		Expect(clean(teardown)).To(Succeed())
+		Expect(store.Reserve(testReservationIdentity, other, "pod-b", devices)).To(Succeed())
+		first := deviceInfoCleanCall{resourceName: resource, deviceID: "vf-one"}
+		second := deviceInfoCleanCall{resourceName: resource, deviceID: "vf-two"}
+		Expect(files.cleanCalls).To(Equal([]deviceInfoCleanCall{first, second, first, second}))
+	})
+
+	It("writes preparation artifacts only after the requested binding succeeds", func() {
+		store := newTestPreparedStore(filepath.Join(GinkgoT().TempDir(), "prepared-state.db"))
+		DeferCleanup(store.Close)
+		dir := GinkgoT().TempDir()
+		files := &fakeDeviceInfoUtils{}
+		manager := newReservationManager(dir, files)
+		claim := kubeletplugin.NamespacedObject{UID: "claim-a", NamespacedName: k8stypes.NamespacedName{Name: "net", Namespace: "default"}}
+		const addr = "0000:01:00.1"
+		vf := &drasriovtypes.PreparedDevice{
+			PciAddress: addr, Config: &configapi.VfConfig{Driver: "vfio-pci"}, OriginalDriver: "iavf",
+			MultusResourceName: "example.com/net", MultusDeviceID: "vf-one",
+			DeviceAttributes: map[string]resourceapi.DeviceAttribute{consts.AttributePciAddress: {StringValue: new(addr)}},
+		}
+		vf.Device.DeviceName = "vf-one"
+		Expect(store.Reserve(testReservationIdentity, claim, "pod-a", drasriovtypes.PreparedDevices{vf})).To(Succeed())
+		record, err := store.Get(claim.UID)
+		Expect(err).NotTo(HaveOccurred())
+		prepare := func() error {
+			return manager.PrepareReservedClaim(context.Background(), store, record.Snapshot())
+		}
+		bindErr := errors.New("VF binding failed")
+		mockHost.EXPECT().BindDeviceDriver(addr, vf.Config).Return("", bindErr)
+		Expect(prepare()).To(MatchError(bindErr))
+		Expect(store.Get(claim.UID)).To(Equal(record))
+		Expect(files.saveCalls).To(BeEmpty())
+		Expect(files.cleanCalls).To(BeEmpty())
+		Expect(os.ReadDir(dir)).To(BeEmpty())
+
+		gomock.InOrder(
+			mockHost.EXPECT().BindDeviceDriver(addr, vf.Config).Return("iavf", nil),
+			mockHost.EXPECT().GetRDMADevicesForPCI(addr).Return(nil),
+			mockHost.EXPECT().GetVFIODeviceFile(addr).Return("/dev/vfio/7", "/dev/vfio/7", nil),
+		)
+		Expect(prepare()).To(Succeed())
+		Expect(files.saveCalls).To(HaveLen(1))
+		Expect(os.ReadDir(dir)).To(HaveLen(2))
+		prepared, err := store.Get(claim.UID)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(prepared.Phase).To(Equal(preparedstate.Prepared))
+		Expect(prepared.Revision).To(Equal(record.Revision + 1))
+	})
+
+	It("retries claim CDI creation from the reservation after a VFIO lookup fails", func() {
+		store := newTestPreparedStore(filepath.Join(GinkgoT().TempDir(), "prepared-state.db"))
+		DeferCleanup(store.Close)
+		dir := GinkgoT().TempDir()
+		manager := newReservationManager(dir, &fakeDeviceInfoUtils{})
+		claim := kubeletplugin.NamespacedObject{UID: "claim-a", NamespacedName: k8stypes.NamespacedName{Name: "net", Namespace: "default"}}
+		const addr = "0000:01:00.1"
+		vf := &drasriovtypes.PreparedDevice{
+			PciAddress:       addr,
+			Config:           &configapi.VfConfig{Driver: "vfio-pci"},
+			DeviceAttributes: map[string]resourceapi.DeviceAttribute{consts.AttributePciAddress: {StringValue: new(addr)}},
+		}
+		vf.Device.DeviceName = "vf-one"
+		Expect(store.Reserve(testReservationIdentity, claim, "pod-a", drasriovtypes.PreparedDevices{vf})).To(Succeed())
+		record, err := store.Get(claim.UID)
+		Expect(err).NotTo(HaveOccurred())
+		write := func() error {
+			return manager.FinishReservedPrepare(context.Background(), store, record.Snapshot())
+		}
+
+		mockHost.EXPECT().GetVFIODeviceFile(addr).Return("", "", os.ErrNotExist)
+		Expect(write()).To(MatchError(os.ErrNotExist))
+		Expect(store.Get(claim.UID)).To(Equal(record))
+		Expect(filepath.Glob(filepath.Join(dir, "*"))).To(BeEmpty())
+		mockHost.EXPECT().GetVFIODeviceFile(addr).Return("/dev/vfio/7", "/dev/vfio/7", nil)
+		Expect(write()).To(Succeed())
+		paths, err := filepath.Glob(filepath.Join(dir, "*claim-a*"))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(paths).To(HaveLen(1))
+		spec, err := cdiapi.ReadSpec(paths[0], 0)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(spec.Spec.Devices).To(HaveLen(1))
+		entry := spec.Spec.Devices[0]
+		Expect(entry.Name).To(Equal("claim-a-vf-one"))
+		Expect(entry.ContainerEdits.Env).To(ContainElement("SRIOVNETWORK_VF_DEVICE_vf_one=" + addr))
+		Expect(entry.ContainerEdits.DeviceNodes).To(ContainElement(&cdispec.DeviceNode{Path: "/dev/vfio/7", HostPath: "/dev/vfio/7", Type: "c"}))
+		prepared, err := store.Get(claim.UID)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(prepared.Phase).To(Equal(preparedstate.Prepared))
+		Expect(write()).To(MatchError(preparedstate.ErrStalePreparation))
+	})
+
+	It("removes only the target claim CDI spec", func() {
+		store := newTestPreparedStore(filepath.Join(GinkgoT().TempDir(), "prepared-state.db"))
+		DeferCleanup(store.Close)
+		dir := GinkgoT().TempDir()
+		manager := newReservationManager(dir, &fakeDeviceInfoUtils{})
+		const podUID = "pod-a"
+		createClaimSpec := func(uid k8stypes.UID, addr string) {
+			claim := kubeletplugin.NamespacedObject{NamespacedName: k8stypes.NamespacedName{Namespace: "default", Name: string(uid)}, UID: uid}
+			device := &drasriovtypes.PreparedDevice{ClaimNamespacedName: claim, PodUID: podUID, PciAddress: addr, Config: &configapi.VfConfig{}}
+			device.Device.DeviceName = "net"
+			device.ContainerEdits = &cdiapi.ContainerEdits{ContainerEdits: &cdispec.ContainerEdits{Env: []string{"TEST_NET=1"}}}
+			devices := drasriovtypes.PreparedDevices{device}
+			Expect(store.Reserve(testReservationIdentity, claim, podUID, devices)).To(Succeed())
+			Expect(manager.cdi.CreateClaimSpecFile(uid, devices)).To(Succeed())
+		}
+		createClaimSpec("claim-b", "0000:01:00.2")
+		Expect(manager.cdi.CreateGlobalPodSpecFile(podUID, []string{"0000:01:00.1", "0000:01:00.2"})).To(Succeed())
+		survivors, err := filepath.Glob(filepath.Join(dir, "*"))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(survivors).To(HaveLen(2))
+
+		createClaimSpec("claim-a", "0000:01:00.1")
+		record, err := store.Get("claim-a")
+		Expect(err).NotTo(HaveOccurred())
+		finish := func() error {
+			return manager.FinishReservedUnprepare(context.Background(), store, record.Snapshot())
+		}
+		Expect(finish()).To(HaveOccurred())
+		Expect(store.BeginUnprepare(record.Snapshot())).To(Succeed())
+		Expect(finish()).To(MatchError(preparedstate.ErrStalePreparation))
+		Expect(filepath.Glob(filepath.Join(dir, "*"))).To(HaveLen(3))
+
+		record, err = store.Get(record.ClaimUID)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(finish()).To(Succeed())
+		Expect(filepath.Glob(filepath.Join(dir, "*"))).To(Equal(survivors))
+		_, err = store.Get(record.ClaimUID)
+		Expect(err).To(MatchError(preparedstate.ErrClaimNotFound))
+	})
+
+	It("rebuilds shared pod CDI from surviving reservations", func() {
+		store := newTestPreparedStore(filepath.Join(GinkgoT().TempDir(), "prepared-state.db"))
+		DeferCleanup(store.Close)
+		dir := GinkgoT().TempDir()
+		handler, err := cdi.NewHandler(dir)
+		Expect(err).NotTo(HaveOccurred())
+		manager := &Manager{cdi: handler}
+		const podUID = "pod-a"
+		reserve := func(uid k8stypes.UID, address string) *preparedstate.ClaimRecord {
+			claim := kubeletplugin.NamespacedObject{NamespacedName: k8stypes.NamespacedName{Namespace: "default", Name: string(uid)}, UID: uid}
+			Expect(store.Reserve(testReservationIdentity, claim, podUID, drasriovtypes.PreparedDevices{{PciAddress: address}})).To(Succeed())
+			record, err := store.Get(uid)
+			Expect(err).NotTo(HaveOccurred())
+			return record
+		}
+		expectPodAddresses := func(addresses string) {
+			paths, err := filepath.Glob(filepath.Join(dir, "*"))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(paths).To(HaveLen(1))
+			spec, err := cdiapi.ReadSpec(paths[0], 0)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(spec.Spec.Devices).To(HaveLen(1))
+			Expect(spec.Spec.Devices[0].Name).To(Equal(podUID))
+			Expect(spec.Spec.Devices[0].ContainerEdits.Env).To(Equal([]string{"SRIOVNETWORK_PCI_ADDRESSES=" + addresses}))
+		}
+		a := reserve("claim-a", "0000:01:00.1")
+		b := reserve("claim-b", "0000:01:00.2")
+		Expect(store.MarkPrepared(b.Snapshot(), b.Devices)).To(Succeed())
+		Expect(manager.RebuildReservedPodSpec(store, podUID)).To(Succeed())
+		expectPodAddresses("0000:01:00.1,0000:01:00.2")
+
+		Expect(store.BeginUnprepare(a.Snapshot())).To(Succeed())
+		Expect(manager.RebuildReservedPodSpec(store, podUID)).To(Succeed())
+		expectPodAddresses("0000:01:00.2")
+
+		b, err = store.Get(b.ClaimUID)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(store.BeginUnprepare(b.Snapshot())).To(Succeed())
+		for range 2 {
+			Expect(manager.RebuildReservedPodSpec(store, podUID)).To(Succeed())
+			Expect(filepath.Glob(filepath.Join(dir, "*"))).To(BeEmpty())
+		}
+	})
+
+	It("holds VFs across restart when shared pod CDI cleanup fails", func() {
+		dbPath := filepath.Join(GinkgoT().TempDir(), "prepared-state.db")
+		store := newTestPreparedStore(dbPath)
+		DeferCleanup(store.Close)
+		dir := GinkgoT().TempDir()
+		handler, err := cdi.NewHandler(dir)
+		Expect(err).NotTo(HaveOccurred())
+		files := &fakeDeviceInfoUtils{}
+		manager := &Manager{cdi: handler, deviceInfoStore: files}
+		claim := kubeletplugin.NamespacedObject{UID: "claim-a", NamespacedName: k8stypes.NamespacedName{Name: "net", Namespace: "default"}}
+		const addr = "0000:01:00.1"
+		vf := &drasriovtypes.PreparedDevice{
+			PciAddress: addr, Config: &configapi.VfConfig{Driver: "vfio-pci"}, OriginalDriver: "iavf",
+			MultusResourceName: "example.com/net", MultusDeviceID: "vf-one",
+			ContainerEdits: &cdiapi.ContainerEdits{ContainerEdits: &cdispec.ContainerEdits{Env: []string{"TEST_NET=1"}}},
+		}
+		vf.Device.DeviceName = "vf-one"
+		devices := drasriovtypes.PreparedDevices{vf}
+		Expect(store.Reserve(testReservationIdentity, claim, "pod-a", devices)).To(Succeed())
+		Expect(handler.CreateGlobalPodSpecFile("pod-a", []string{addr})).To(Succeed())
+		entries, err := os.ReadDir(dir)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(entries).To(HaveLen(1))
+		podSpec := filepath.Join(dir, entries[0].Name())
+		Expect(handler.CreateClaimSpecFile(claim.UID, devices)).To(Succeed())
+
+		// A nonempty directory at the pod spec path makes removal fail even as root.
+		Expect(os.Remove(podSpec)).To(Succeed())
+		Expect(os.Mkdir(podSpec, 0700)).To(Succeed())
+		blocker := filepath.Join(podSpec, "blocker")
+		Expect(os.WriteFile(blocker, nil, 0600)).To(Succeed())
+		record, err := store.Get(claim.UID)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(store.BeginUnprepare(record.Snapshot())).To(Succeed())
+		teardown, err := store.Get(claim.UID)
+		Expect(err).NotTo(HaveOccurred())
+		finish := func() error {
+			return manager.FinishReservedUnprepare(context.Background(), store, teardown.Snapshot())
+		}
+		mockHost.EXPECT().RestoreDeviceDriver(addr, "iavf").Return(nil).Times(2)
+		Expect(finish()).To(MatchError(ContainSubstring("rebuild CDI spec for pod")))
+		Expect(os.ReadDir(dir)).To(HaveLen(1))
+		Expect(files.cleanCalls).To(HaveLen(1))
+		Expect(store.Close()).To(Succeed())
+		store, err = preparedstate.Open(dbPath)
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(store.Close)
+		Expect(store.Get(claim.UID)).To(Equal(teardown))
+		other := claim
+		other.UID = "claim-b"
+		Expect(store.Reserve(testReservationIdentity, other, "pod-b", devices)).To(MatchError(preparedstate.ErrDeviceInUse))
+
+		Expect(os.Remove(blocker)).To(Succeed())
+		Expect(os.Remove(podSpec)).To(Succeed())
+		Expect(handler.CreateGlobalPodSpecFile("pod-a", []string{addr})).To(Succeed())
+		Expect(finish()).To(Succeed())
+		Expect(os.ReadDir(dir)).To(BeEmpty())
+		_, err = store.Get(claim.UID)
+		Expect(err).To(MatchError(preparedstate.ErrClaimNotFound))
+		Expect(store.Reserve(testReservationIdentity, other, "pod-b", devices)).To(Succeed())
+	})
+
+	Context("restoring bindings during unprepare", func() {
+		var manager *Manager
+		var record preparedstate.ClaimRecord
+		var store *preparedstate.Store
+
+		BeforeEach(func() {
+			manager = newReservationManager(GinkgoT().TempDir(), &fakeDeviceInfoUtils{})
+			cfg := &configapi.VfConfig{Driver: "vfio-pci"}
+			record = preparedstate.ClaimRecord{
+				Version: preparedstate.RecordVersion, ClaimUID: "claim-a", PodUID: "pod-a",
+				Phase: preparedstate.Unpreparing, Incarnation: "prep-a", Revision: 2,
+				Devices: drasriovtypes.PreparedDevices{
+					{PciAddress: "0000:01:00.1", Config: cfg, OriginalDriver: "iavf"},
+					{PciAddress: "0000:01:00.2", Config: cfg, OriginalDriverInspected: true},
+					{PciAddress: "0000:01:00.3", Config: &configapi.VfConfig{}},
+				},
+			}
+		})
+
+		// Each case installs the record it expects recovery to find on disk.
+		openStore := func() {
+			path := filepath.Join(GinkgoT().TempDir(), "prepared-state.db")
+			db, err := bolt.Open(path, 0600, nil)
+			Expect(err).NotTo(HaveOccurred())
+			data, err := json.Marshal(record)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(db.Update(func(tx *bolt.Tx) error {
+				bucket, err := tx.CreateBucket([]byte("claims"))
+				if err != nil {
+					return err
+				}
+				return bucket.Put([]byte(record.ClaimUID), data)
+			})).To(Succeed())
+			Expect(db.Close()).To(Succeed())
+			store, err = preparedstate.Open(path)
+			Expect(err).NotTo(HaveOccurred())
+			DeferCleanup(func() {
+				Expect(store.Close()).To(Succeed())
+			})
+		}
+		restore := func() error {
+			return manager.FinishReservedUnprepare(context.Background(), store, record.Snapshot())
+		}
+
+		It("restores only the verified VF when another VF is absent", func(ctx SpecContext) {
+			record.Devices[0].Device.DeviceName = "vf"
+			record.Devices[1].Device.DeviceName = "gone"
+			openStore()
+			manager.allocatable = drasriovtypes.AllocatableDevices{"vf": {Attributes: map[resourceapi.QualifiedName]resourceapi.DeviceAttribute{
+				consts.AttributePciAddress: {StringValue: &record.Devices[0].PciAddress},
+			}}}
+			mockHost.EXPECT().GetDriverByBusAndDevice("0000:01:00.1").Return("vfio-pci", nil)
+			mockHost.EXPECT().GetDriverByBusAndDevice("0000:01:00.2").Return("", os.ErrNotExist)
+			mockHost.EXPECT().RestoreDeviceDriver("0000:01:00.1", "iavf").Return(nil)
+			Expect(manager.ResumeTeardown(ctx, store, &record)).To(Succeed())
+			Expect(store.Get(record.ClaimUID)).Error().To(MatchError(preparedstate.ErrClaimNotFound))
+		})
+
+		DescribeTable("checks VF presence after a failed restore", func(inspectErr error, released bool) {
+			openStore()
+			restoreErr := errors.New("bind failed")
+			mockHost.EXPECT().RestoreDeviceDriver("0000:01:00.1", "iavf").Return(restoreErr)
+			mockHost.EXPECT().GetDriverByBusAndDevice("0000:01:00.1").Return("", inspectErr)
+			if released {
+				mockHost.EXPECT().RestoreDeviceDriver("0000:01:00.2", "").Return(nil)
+				Expect(restore()).To(Succeed())
+				Expect(store.Get(record.ClaimUID)).Error().To(MatchError(preparedstate.ErrClaimNotFound))
+				return
+			}
+			Expect(restore()).To(MatchError(restoreErr))
+			Expect(store.Get(record.ClaimUID)).To(Equal(&record))
+		},
+			Entry("continues when the VF disappeared", os.ErrNotExist, true),
+			Entry("retains the claim when inspection fails", os.ErrPermission, false),
+		)
+
+		It("retains ownership on partial restoration and can retry", func() {
+			openStore()
+			restoreErr := errors.New("unbind failed")
+			mockHost.EXPECT().RestoreDeviceDriver("0000:01:00.1", "iavf").Return(nil).Times(2)
+			mockHost.EXPECT().RestoreDeviceDriver("0000:01:00.2", "").Return(restoreErr)
+			// The VF is still on the host, so the failed restore must be retried.
+			mockHost.EXPECT().GetDriverByBusAndDevice("0000:01:00.2").Return("vfio-pci", nil)
+			Expect(restore()).To(MatchError(restoreErr))
+			other := kubeletplugin.NamespacedObject{
+				NamespacedName: k8stypes.NamespacedName{Name: "other", Namespace: "default"}, UID: "other",
+			}
+			Expect(store.Reserve(testReservationIdentity, other, "pod-b", record.Devices)).To(MatchError(preparedstate.ErrDeviceInUse))
+			mockHost.EXPECT().RestoreDeviceDriver("0000:01:00.2", "").Return(nil)
+			Expect(store.Get(record.ClaimUID)).To(Equal(&record))
+			Expect(restore()).To(Succeed())
+			Expect(store.Reserve(testReservationIdentity, other, "pod-b", record.Devices)).To(Succeed())
+		})
+
+		It("rejects an unknown original binding before changing any VF", func() {
+			record.Devices[1].OriginalDriverInspected = false
+			openStore()
+			Expect(restore()).To(MatchError(ContainSubstring("original driver binding is unknown")))
+		})
+
+		It("waits for detach before restoring a binding", func() {
+			record.Attachments = []preparedstate.Attachment{{Phase: preparedstate.DeletePending}}
+			openStore()
+			Expect(restore()).To(MatchError(ContainSubstring("still has 1 attachments")))
+		})
 	})
 
 	Context("GetAllocatableDevices", func() {
@@ -177,141 +1118,6 @@ var _ = Describe("Manager", Serial, func() {
 		})
 	})
 
-	Context("unprepareDevices", func() {
-		It("should restore original driver when driver was changed", func() {
-			preparedDevices := drasriovtypes.PreparedDevices{
-				&drasriovtypes.PreparedDevice{
-					PciAddress:     "0000:01:00.1",
-					OriginalDriver: "ixgbevf",
-					Config: &configapi.VfConfig{
-						Driver: "vfio-pci",
-					},
-				},
-			}
-
-			mockHost.EXPECT().RestoreDeviceDriver("0000:01:00.1", "ixgbevf").Return(nil)
-
-			m := &Manager{}
-			err := m.unprepareDevices(preparedDevices)
-			Expect(err).NotTo(HaveOccurred())
-		})
-
-		It("restores the remaining drivers and returns the error when a restore fails", func() {
-			config := &configapi.VfConfig{Driver: "vfio-pci"}
-			preparedDevices := drasriovtypes.PreparedDevices{
-				{PciAddress: "0000:01:00.1", OriginalDriver: "ixgbevf", Config: config},
-				{PciAddress: "0000:01:00.2", OriginalDriver: "ixgbevf", Config: config},
-			}
-
-			restoreErr := fmt.Errorf("restore failed")
-			gomock.InOrder(
-				mockHost.EXPECT().RestoreDeviceDriver("0000:01:00.1", "ixgbevf").Return(restoreErr),
-				mockHost.EXPECT().RestoreDeviceDriver("0000:01:00.2", "ixgbevf").Return(nil),
-			)
-
-			m := &Manager{}
-			err := m.unprepareDevices(preparedDevices)
-			Expect(err).To(MatchError(restoreErr))
-			Expect(err.Error()).To(ContainSubstring("failed to restore original driver"))
-		})
-
-		It("should skip driver restoration when no driver was set", func() {
-			preparedDevices := drasriovtypes.PreparedDevices{
-				&drasriovtypes.PreparedDevice{
-					PciAddress:     "0000:01:00.1",
-					OriginalDriver: "ixgbevf",
-					Config:         &configapi.VfConfig{},
-				},
-			}
-
-			// No mock expectation - RestoreDeviceDriver should not be called
-
-			m := &Manager{}
-			err := m.unprepareDevices(preparedDevices)
-			Expect(err).NotTo(HaveOccurred())
-		})
-
-		It("should skip nil and nil-config prepared device entries", func() {
-			preparedDevices := drasriovtypes.PreparedDevices{
-				nil,
-				&drasriovtypes.PreparedDevice{
-					PciAddress: "0000:01:00.2",
-				},
-				&drasriovtypes.PreparedDevice{
-					PciAddress:     "0000:01:00.3",
-					OriginalDriver: "ixgbevf",
-					Config:         &configapi.VfConfig{},
-				},
-			}
-
-			m := &Manager{}
-			err := m.unprepareDevices(preparedDevices)
-			Expect(err).NotTo(HaveOccurred())
-		})
-	})
-
-	Context("Unprepare", func() {
-		It("should call unprepareDevices and attempt to delete CDI spec files", func() {
-			cdiHandler, err := cdi.NewHandler(GinkgoT().TempDir())
-			Expect(err).NotTo(HaveOccurred())
-
-			preparedDevices := drasriovtypes.PreparedDevices{
-				&drasriovtypes.PreparedDevice{
-					PciAddress:     "0000:01:00.1",
-					OriginalDriver: "",
-					PodUID:         "pod-uid-123",
-					Config:         &configapi.VfConfig{},
-				},
-			}
-
-			m := &Manager{
-				cdi: cdiHandler,
-			}
-
-			err = m.Unprepare("claim-uid-123", preparedDevices)
-			Expect(err).NotTo(HaveOccurred())
-		})
-
-		It("should not panic when preparedDevices is empty", func() {
-			cdiHandler, err := cdi.NewHandler(GinkgoT().TempDir())
-			Expect(err).NotTo(HaveOccurred())
-
-			m := &Manager{
-				cdi: cdiHandler,
-			}
-
-			Expect(func() {
-				_ = m.Unprepare("claim-uid-123", drasriovtypes.PreparedDevices{})
-			}).NotTo(Panic())
-		})
-
-		It("should not panic when preparedDevices is nil", func() {
-			cdiHandler, err := cdi.NewHandler(GinkgoT().TempDir())
-			Expect(err).NotTo(HaveOccurred())
-
-			m := &Manager{
-				cdi: cdiHandler,
-			}
-
-			Expect(func() {
-				_ = m.Unprepare("claim-uid-123", nil)
-			}).NotTo(Panic())
-		})
-
-		It("should not panic when first prepared device entry is nil", func() {
-			cdiHandler, err := cdi.NewHandler(GinkgoT().TempDir())
-			Expect(err).NotTo(HaveOccurred())
-
-			m := &Manager{
-				cdi: cdiHandler,
-			}
-
-			Expect(func() {
-				_ = m.Unprepare("claim-uid-123", drasriovtypes.PreparedDevices{nil})
-			}).NotTo(Panic())
-		})
-	})
-
 	Context("SetRepublishCallback", func() {
 		It("should set the republish callback", func() {
 			m := &Manager{}
@@ -326,862 +1132,59 @@ var _ = Describe("Manager", Serial, func() {
 		})
 	})
 
-	Context("PrepareDevicesForClaim", func() {
-		It("should return error when config decoding fails", func() {
-			cdiHandler, err := cdi.NewHandler(GinkgoT().TempDir())
-			Expect(err).NotTo(HaveOccurred())
-
-			m := &Manager{
-				cdi:         cdiHandler,
-				allocatable: drasriovtypes.AllocatableDevices{},
-			}
-
-			claim := &resourceapi.ResourceClaim{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "test-claim",
-					Namespace: "test-ns",
-					UID:       "claim-uid",
-				},
-				Status: resourceapi.ResourceClaimStatus{
-					Allocation: &resourceapi.AllocationResult{
-						Devices: resourceapi.DeviceAllocationResult{
-							Config: []resourceapi.DeviceAllocationConfiguration{
-								{
-									Source:   resourceapi.AllocationConfigSourceClass,
-									Requests: []string{"req1"},
-									DeviceConfiguration: resourceapi.DeviceConfiguration{
-										Opaque: &resourceapi.OpaqueDeviceConfiguration{
-											Driver: consts.DriverName,
-											Parameters: runtime.RawExtension{
-												Raw: []byte("invalid json"),
-											},
-										},
-									},
-								},
-							},
-						},
-					},
-				},
-			}
-
-			ifNameIndex := 0
-			_, err = m.PrepareDevicesForClaim(context.Background(), &ifNameIndex, claim)
-			Expect(err).To(HaveOccurred())
-			Expect(err.Error()).To(ContainSubstring("error creating map of opaque device config"))
+	DescribeTable("resolves the entire claim's NADs before binding any VF", func(ctx SpecContext, mode consts.ConfigurationMode) {
+		const namespace, network, resource = "test-ns", "rail", "example.com/rail"
+		m := newTestManagerWithK8sClient(&netattdefv1.NetworkAttachmentDefinition{
+			ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: network, Annotations: map[string]string{consts.MultusResourceNameAnnotation: resource}},
+			Spec:       netattdefv1.NetworkAttachmentDefinitionSpec{Config: `{"name":"rail","type":"sriov"}`},
 		})
-
-		It("should return standalone net-attach-def lookup errors from PrepareDevicesForClaim", func() {
-			cdiHandler, err := cdi.NewHandler(GinkgoT().TempDir())
-			Expect(err).NotTo(HaveOccurred())
-			k8sClientManager := newTestManagerWithK8sClient()
-
-			m := &Manager{
-				k8sClient:              k8sClientManager.k8sClient,
-				cdi:                    cdiHandler,
-				configurationMode:      string(consts.ConfigurationModeStandalone),
-				allocatable:            drasriovtypes.AllocatableDevices{},
-				deviceInfoStore:        NewDeviceInfoStore(),
-				defaultInterfacePrefix: "vfnet",
-			}
-			m.allocatable["device1"] = resourceapi.Device{
-				Name: "device1",
-				Attributes: map[resourceapi.QualifiedName]resourceapi.DeviceAttribute{
-					consts.AttributePciAddress: {StringValue: new("0000:01:00.1")},
-				},
-			}
-
-			claim := &resourceapi.ResourceClaim{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "test-claim",
-					Namespace: "test-ns",
-					UID:       "claim-uid",
-				},
-				Status: resourceapi.ResourceClaimStatus{
-					Allocation: &resourceapi.AllocationResult{
-						Devices: resourceapi.DeviceAllocationResult{
-							Results: []resourceapi.DeviceRequestAllocationResult{
-								{
-									Driver:  consts.DriverName,
-									Device:  "device1",
-									Request: "req1",
-									Pool:    "pool1",
-								},
-							},
-							Config: []resourceapi.DeviceAllocationConfiguration{
-								{
-									Source:   resourceapi.AllocationConfigSourceClass,
-									Requests: []string{"req1"},
-									DeviceConfiguration: resourceapi.DeviceConfiguration{
-										Opaque: &resourceapi.OpaqueDeviceConfiguration{
-											Driver: consts.DriverName,
-											Parameters: runtime.RawExtension{
-												Raw: []byte(`{"apiVersion":"sriovnetwork.k8snetworkplumbingwg.io/v1alpha1","kind":"VfConfig","netAttachDefName":"missing-net"}`),
-											},
-										},
-									},
-								},
-							},
-						},
-					},
-					ReservedFor: []resourceapi.ResourceClaimConsumerReference{
-						{UID: "pod-uid"},
-					},
-				},
-			}
-
-			ifNameIndex := 0
-			_, err = m.PrepareDevicesForClaim(context.Background(), &ifNameIndex, claim)
-			Expect(err).To(HaveOccurred())
-			Expect(err.Error()).To(ContainSubstring("error applying config on device"))
-			Expect(err.Error()).To(ContainSubstring("error getting net attach def raw config"))
-		})
-
-		It("should return error when no devices are prepared for the claim", func() {
-			cdiHandler, err := cdi.NewHandler(GinkgoT().TempDir())
-			Expect(err).NotTo(HaveOccurred())
-			m := &Manager{
-				cdi:         cdiHandler,
-				allocatable: drasriovtypes.AllocatableDevices{},
-			}
-			claim := &resourceapi.ResourceClaim{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "test-claim",
-					Namespace: "test-ns",
-					UID:       "claim-uid",
-				},
-				Status: resourceapi.ResourceClaimStatus{
-					Allocation: &resourceapi.AllocationResult{
-						Devices: resourceapi.DeviceAllocationResult{
-							Results: []resourceapi.DeviceRequestAllocationResult{
-								{Driver: "other.driver", Device: "device1", Request: "req1", Pool: "pool1"},
-							},
-						},
-					},
-				},
-			}
-
-			ifNameIndex := 0
-			_, err = m.PrepareDevicesForClaim(context.Background(), &ifNameIndex, claim)
-			Expect(err).To(HaveOccurred())
-			Expect(err.Error()).To(ContainSubstring("no prepared devices found for claim"))
-		})
-
-		DescribeTable("resolves the entire claim's NADs before binding any VF", func(ctx SpecContext, mode consts.ConfigurationMode) {
-			const namespace, network, resource = "test-ns", "rail", "example.com/rail"
-			m := newTestManagerWithK8sClient(&netattdefv1.NetworkAttachmentDefinition{
-				ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: network, Annotations: map[string]string{consts.MultusResourceNameAnnotation: resource}},
-				Spec:       netattdefv1.NetworkAttachmentDefinitionSpec{Config: `{"name":"rail","type":"sriov"}`},
-			})
-			m.configurationMode = string(mode)
-			var err error
-			m.cdi, err = cdi.NewHandler(GinkgoT().TempDir())
-			Expect(err).NotTo(HaveOccurred())
-			m.allocatable = drasriovtypes.AllocatableDevices{}
-			claim := &resourceapi.ResourceClaim{ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: "claim", UID: "claim-uid"},
-				Status: resourceapi.ResourceClaimStatus{
-					Allocation:  &resourceapi.AllocationResult{},
-					ReservedFor: []resourceapi.ResourceClaimConsumerReference{{UID: "pod-uid"}},
-				},
-			}
-			for i, nadName := range []string{network, "missing-rail"} {
-				name, pci := fmt.Sprintf("device%d", i), fmt.Sprintf("0000:01:00.%d", i+1)
-				m.allocatable[name] = resourceapi.Device{Name: name, Attributes: map[resourceapi.QualifiedName]resourceapi.DeviceAttribute{
-					consts.AttributePciAddress:         {StringValue: new(pci)},
-					consts.AttributeMultusDeviceID:     {StringValue: new(pci)},
-					consts.AttributeMultusResourceName: {StringValue: new(resource)},
-					consts.AttributeNetAttachDefName:   {StringValue: new(nadName)},
-				}}
-				claim.Status.Allocation.Devices.Results = append(claim.Status.Allocation.Devices.Results,
-					resourceapi.DeviceRequestAllocationResult{Driver: consts.DriverName, Pool: "pool", Device: name, Request: name})
-			}
-			config := configapi.DefaultVfConfig()
-			config.Driver = "vfio-pci"
-			raw, err := json.Marshal(config)
-			Expect(err).NotTo(HaveOccurred())
-			claim.Status.Allocation.Devices.Config = []resourceapi.DeviceAllocationConfiguration{{
-				Source:   resourceapi.AllocationConfigSourceClass,
-				Requests: []string{claim.Status.Allocation.Devices.Results[0].Request},
-				DeviceConfiguration: resourceapi.DeviceConfiguration{Opaque: &resourceapi.OpaqueDeviceConfiguration{
-					Driver: consts.DriverName, Parameters: runtime.RawExtension{Raw: raw},
-				}},
-			}}
-
-			var binds []string
-			mockHost.EXPECT().BindDeviceDriver(gomock.Any(), gomock.Any()).DoAndReturn(func(pci string, _ *configapi.VfConfig) (string, error) {
-				binds = append(binds, pci)
-				return "iavf", nil
-			}).AnyTimes()
-			_, err = m.PrepareDevicesForClaim(ctx, new(int), claim)
-			Expect(err).To(MatchError(ContainSubstring("missing-rail")))
-			Expect(binds).To(BeEmpty(), "a later NAD failure must occur before the first bind")
-		},
-			Entry("in STANDALONE", consts.ConfigurationModeStandalone),
-			Entry("in MULTUS", consts.ConfigurationModeMultus),
-		)
-
-		It("should include rollback failure when sync fails after binding changes", func() {
-			cdiHandler, err := cdi.NewHandler(GinkgoT().TempDir())
-			Expect(err).NotTo(HaveOccurred())
-			fakeStore := &fakeDeviceInfoUtils{saveErr: fmt.Errorf("save failed")}
-			m := &Manager{
-				cdi:               cdiHandler,
-				deviceInfoStore:   fakeStore,
-				configurationMode: string(consts.ConfigurationModeMultus),
-				allocatable: drasriovtypes.AllocatableDevices{
-					"device1": {
-						Name: "device1",
-						Attributes: map[resourceapi.QualifiedName]resourceapi.DeviceAttribute{
-							consts.AttributePciAddress:         {StringValue: new("0000:01:00.1")},
-							consts.AttributeMultusResourceName: {StringValue: new("intel.com/sriov")},
-							consts.AttributeMultusDeviceID:     {StringValue: new("0000:01:00.1")},
-						},
-					},
-				},
-			}
-
-			mockHost.EXPECT().BindDeviceDriver("0000:01:00.1", gomock.Any()).Return("ixgbevf", nil)
-			mockHost.EXPECT().GetVFIODeviceFile("0000:01:00.1").Return("/dev/vfio/1", "/dev/vfio/1", nil)
-			// iommuAvailable is false (zero value), so GetVFIOCdevPath is not probed for.
-			mockHost.EXPECT().GetRDMADevicesForPCI("0000:01:00.1").Return([]string{})
-			mockHost.EXPECT().RestoreDeviceDriver("0000:01:00.1", "ixgbevf").Return(fmt.Errorf("restore failed"))
-
-			claim := &resourceapi.ResourceClaim{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "test-claim",
-					Namespace: "test-ns",
-					UID:       "claim-uid",
-				},
-				Status: resourceapi.ResourceClaimStatus{
-					Allocation: &resourceapi.AllocationResult{
-						Devices: resourceapi.DeviceAllocationResult{
-							Results: []resourceapi.DeviceRequestAllocationResult{
-								{Driver: consts.DriverName, Device: "device1", Request: "req1", Pool: "pool1"},
-							},
-							Config: []resourceapi.DeviceAllocationConfiguration{
-								{
-									Source:   resourceapi.AllocationConfigSourceClass,
-									Requests: []string{"req1"},
-									DeviceConfiguration: resourceapi.DeviceConfiguration{
-										Opaque: &resourceapi.OpaqueDeviceConfiguration{
-											Driver: consts.DriverName,
-											Parameters: runtime.RawExtension{
-												Raw: []byte(`{"apiVersion":"sriovnetwork.k8snetworkplumbingwg.io/v1alpha1","kind":"VfConfig","driver":"vfio-pci"}`),
-											},
-										},
-									},
-								},
-							},
-						},
-					},
-					ReservedFor: []resourceapi.ResourceClaimConsumerReference{
-						{UID: "pod-uid"},
-					},
-				},
-			}
-
-			ifNameIndex := 0
-			_, err = m.PrepareDevicesForClaim(context.Background(), &ifNameIndex, claim)
-			Expect(err).To(HaveOccurred())
-			Expect(err.Error()).To(ContainSubstring("unable to create device-info files for claim"))
-			Expect(err.Error()).To(ContainSubstring("rollback failed"))
-		})
-
-		It("should include cleanup failure details when post-sync cleanup fails", func() {
-			cdiHandler, err := cdi.NewHandler(GinkgoT().TempDir())
-			Expect(err).NotTo(HaveOccurred())
-			fakeStore := &fakeDeviceInfoUtils{
-				saveErr:   fmt.Errorf("save failed"),
-				cleanErrs: []error{nil, fmt.Errorf("clean failed")},
-			}
-			m := &Manager{
-				cdi:               cdiHandler,
-				deviceInfoStore:   fakeStore,
-				configurationMode: string(consts.ConfigurationModeMultus),
-				allocatable: drasriovtypes.AllocatableDevices{
-					"device1": {
-						Name: "device1",
-						Attributes: map[resourceapi.QualifiedName]resourceapi.DeviceAttribute{
-							consts.AttributePciAddress:         {StringValue: new("0000:01:00.1")},
-							consts.AttributeMultusResourceName: {StringValue: new("intel.com/sriov")},
-							consts.AttributeMultusDeviceID:     {StringValue: new("0000:01:00.1")},
-						},
-					},
-				},
-			}
-
-			mockHost.EXPECT().BindDeviceDriver("0000:01:00.1", gomock.Any()).Return("", nil)
-			mockHost.EXPECT().GetRDMADevicesForPCI("0000:01:00.1").Return([]string{})
-
-			claim := &resourceapi.ResourceClaim{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "test-claim",
-					Namespace: "test-ns",
-					UID:       "claim-uid",
-				},
-				Status: resourceapi.ResourceClaimStatus{
-					Allocation: &resourceapi.AllocationResult{
-						Devices: resourceapi.DeviceAllocationResult{
-							Results: []resourceapi.DeviceRequestAllocationResult{
-								{Driver: consts.DriverName, Device: "device1", Request: "req1", Pool: "pool1"},
-							},
-						},
-					},
-					ReservedFor: []resourceapi.ResourceClaimConsumerReference{
-						{UID: "pod-uid"},
-					},
-				},
-			}
-
-			ifNameIndex := 0
-			_, err = m.PrepareDevicesForClaim(context.Background(), &ifNameIndex, claim)
-			Expect(err).To(HaveOccurred())
-			Expect(err.Error()).To(ContainSubstring("unable to create device-info files for claim"))
-			Expect(err.Error()).To(ContainSubstring("cleanup after device-info sync failure failed"))
-		})
-
-		It("should use default config when no config found for driver", func() {
-			cdiHandler, err := cdi.NewHandler(GinkgoT().TempDir())
-			Expect(err).NotTo(HaveOccurred())
-
-			m := &Manager{
-				cdi: cdiHandler,
-				allocatable: drasriovtypes.AllocatableDevices{
-					"device1": {
-						Name: "device1",
-						Attributes: map[resourceapi.QualifiedName]resourceapi.DeviceAttribute{
-							consts.AttributePciAddress: {
-								StringValue: new("0000:01:00.1"),
-							},
-						},
-					},
-				},
-				configurationMode: string(consts.ConfigurationModeMultus),
-			}
-
-			claim := &resourceapi.ResourceClaim{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "test-claim",
-					Namespace: "test-ns",
-					UID:       "claim-uid",
-				},
-				Status: resourceapi.ResourceClaimStatus{
-					Allocation: &resourceapi.AllocationResult{
-						Devices: resourceapi.DeviceAllocationResult{
-							Results: []resourceapi.DeviceRequestAllocationResult{
-								{
-									Driver:  consts.DriverName,
-									Device:  "device1",
-									Request: "req1",
-									Pool:    "pool1",
-								},
-							},
-							Config: []resourceapi.DeviceAllocationConfiguration{
-								// No config for our driver
-								{
-									Source:   resourceapi.AllocationConfigSourceClass,
-									Requests: []string{"req1"},
-									DeviceConfiguration: resourceapi.DeviceConfiguration{
-										Opaque: &resourceapi.OpaqueDeviceConfiguration{
-											Driver: "other.driver.com",
-											Parameters: runtime.RawExtension{
-												Raw: []byte(`{}`),
-											},
-										},
-									},
-								},
-							},
-						},
-					},
-					ReservedFor: []resourceapi.ResourceClaimConsumerReference{
-						{UID: "pod-uid"},
-					},
-				},
-			}
-
-			mockHost.EXPECT().BindDeviceDriver("0000:01:00.1", gomock.Any()).Return("", nil)
-
-			ifNameIndex := 0
-			prepared, err := m.PrepareDevicesForClaim(context.Background(), &ifNameIndex, claim)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(prepared).To(HaveLen(1))
-			Expect(prepared[0].NetAttachDefConfig).To(BeEmpty())
-			Expect(claim.Status.Devices).To(BeEmpty(), "prepare must not write onto the kubelet's copy of the claim")
-		})
-	})
-
-	Context("prepareDevices", func() {
-		It("should skip devices for other drivers", func() {
-			m := &Manager{
-				allocatable: drasriovtypes.AllocatableDevices{},
-			}
-
-			vfConfig := &configapi.VfConfig{
-				NetAttachDefName: "test-net",
-			}
-
-			claim := &resourceapi.ResourceClaim{
-				Status: resourceapi.ResourceClaimStatus{
-					Allocation: &resourceapi.AllocationResult{
-						Devices: resourceapi.DeviceAllocationResult{
-							Results: []resourceapi.DeviceRequestAllocationResult{
-								{
-									Driver:  "other.driver.com",
-									Device:  "device1",
-									Request: "req1",
-								},
-							},
-						},
-					},
-				},
-			}
-
-			resultsConfig := map[string]*configapi.VfConfig{
-				"req1": vfConfig,
-			}
-
-			ifNameIndex := 0
-			devices, err := m.prepareDevices(context.Background(), &ifNameIndex, claim, resultsConfig, m.allocatable, nil)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(devices).To(HaveLen(0))
-		})
-
-		It("should use default config when config not found for request", func() {
-			cdiHandler, err := cdi.NewHandler(GinkgoT().TempDir())
-			Expect(err).NotTo(HaveOccurred())
-
-			m := &Manager{
-				cdi: cdiHandler,
-				allocatable: drasriovtypes.AllocatableDevices{
-					"device1": {
-						Name: "device1",
-						Attributes: map[resourceapi.QualifiedName]resourceapi.DeviceAttribute{
-							consts.AttributePciAddress: {
-								StringValue: new("0000:01:00.1"),
-							},
-						},
-					},
-				},
-				configurationMode: string(consts.ConfigurationModeMultus),
-			}
-
-			claim := &resourceapi.ResourceClaim{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "test-claim",
-					Namespace: "test-ns",
-					UID:       "claim-uid",
-				},
-				Status: resourceapi.ResourceClaimStatus{
-					Allocation: &resourceapi.AllocationResult{
-						Devices: resourceapi.DeviceAllocationResult{
-							Results: []resourceapi.DeviceRequestAllocationResult{
-								{
-									Driver:  consts.DriverName,
-									Device:  "device1",
-									Request: "req1",
-									Pool:    "pool1",
-								},
-							},
-						},
-					},
-					ReservedFor: []resourceapi.ResourceClaimConsumerReference{
-						{UID: "pod-uid"},
-					},
-				},
-			}
-
-			resultsConfig := map[string]*configapi.VfConfig{
-				// Missing req1
-			}
-
-			mockHost.EXPECT().BindDeviceDriver("0000:01:00.1", gomock.Any()).Return("", nil)
-
-			ifNameIndex := 0
-			prepared, err := m.prepareDevices(context.Background(), &ifNameIndex, claim, resultsConfig, m.allocatable, nil)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(prepared).To(HaveLen(1))
-			Expect(prepared[0].IfName).To(Equal(""))
-		})
-
-		It("should return error when device not found in allocatable devices", func() {
-			m := &Manager{
-				allocatable: drasriovtypes.AllocatableDevices{
-					// device1 not present
-				},
-			}
-
-			vfConfig := &configapi.VfConfig{
-				NetAttachDefName: "test-net",
-			}
-
-			claim := &resourceapi.ResourceClaim{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "test-claim",
-					Namespace: "test-ns",
-					UID:       "claim-uid",
-				},
-				Status: resourceapi.ResourceClaimStatus{
-					Allocation: &resourceapi.AllocationResult{
-						Devices: resourceapi.DeviceAllocationResult{
-							Results: []resourceapi.DeviceRequestAllocationResult{
-								{
-									Driver:  consts.DriverName,
-									Device:  "device1",
-									Request: "req1",
-									Pool:    "pool1",
-								},
-							},
-						},
-					},
-					ReservedFor: []resourceapi.ResourceClaimConsumerReference{
-						{UID: "pod-uid"},
-					},
-				},
-			}
-
-			resultsConfig := map[string]*configapi.VfConfig{
-				"req1": vfConfig,
-			}
-
-			ifNameIndex := 0
-			_, err := m.prepareDevices(context.Background(), &ifNameIndex, claim, resultsConfig, m.allocatable, nil)
-			Expect(err).To(HaveOccurred())
-			Expect(err.Error()).To(ContainSubstring("error applying config on device"))
-		})
-
-		It("should successfully prepare devices and populate claim status", func() {
-			netAttachDef := &netattdefv1.NetworkAttachmentDefinition{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "test-net",
-					Namespace: "test-ns",
-				},
-				Spec: netattdefv1.NetworkAttachmentDefinitionSpec{
-					Config: `{"cniVersion":"0.3.1","type":"sriov"}`,
-				},
-			}
-
-			cdiHandler, err := cdi.NewHandler(GinkgoT().TempDir())
-			Expect(err).NotTo(HaveOccurred())
-
-			m := newTestManagerWithK8sClient(netAttachDef)
-			m.cdi = cdiHandler
-			m.defaultInterfacePrefix = "net"
-			m.allocatable = drasriovtypes.AllocatableDevices{
-				"device1": resourceapi.Device{
-					Name: "device1",
-					Attributes: map[resourceapi.QualifiedName]resourceapi.DeviceAttribute{
-						consts.AttributePciAddress: {
-							StringValue: new("0000:01:00.1"),
-						},
-					},
-				},
-			}
-
-			vfConfig := &configapi.VfConfig{
-				NetAttachDefName: "test-net",
-			}
-
-			claim := &resourceapi.ResourceClaim{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "test-claim",
-					Namespace: "test-ns",
-					UID:       "claim-uid",
-				},
-				Status: resourceapi.ResourceClaimStatus{
-					Allocation: &resourceapi.AllocationResult{
-						Devices: resourceapi.DeviceAllocationResult{
-							Results: []resourceapi.DeviceRequestAllocationResult{
-								{
-									Driver:  consts.DriverName,
-									Device:  "device1",
-									Request: "req1",
-									Pool:    "pool1",
-								},
-							},
-						},
-					},
-					ReservedFor: []resourceapi.ResourceClaimConsumerReference{
-						{UID: "pod-uid"},
-					},
-				},
-			}
-
-			resultsConfig := map[string]*configapi.VfConfig{
-				"req1": vfConfig,
-			}
-
-			mockHost.EXPECT().BindDeviceDriver("0000:01:00.1", vfConfig).Return("", nil)
-
-			ifNameIndex := 0
-			devices, err := m.prepareDevices(context.Background(), &ifNameIndex, claim, resultsConfig, m.allocatable, nil)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(devices).To(HaveLen(1))
-
-			Expect(devices[0].PciAddress).To(Equal("0000:01:00.1"))
-			Expect(devices[0].IfName).To(Equal("net0"))
-			Expect(devices[0].PodUID).To(Equal("pod-uid"))
-			Expect(devices[0].Device.DeviceName).To(Equal("device1"))
-			Expect(devices[0].Device.PoolName).To(Equal("pool1"))
-			Expect(devices[0].Device.RequestNames).To(Equal([]string{"req1"}))
-
-			// The status entry carries the applied config; the kubelet's copy is untouched.
-			status, err := devices[0].AllocatedDeviceStatus()
-			Expect(err).NotTo(HaveOccurred())
-			Expect(status.Device).To(Equal("device1"))
-			Expect(status.Pool).To(Equal("pool1"))
-			Expect(status.Driver).To(Equal(consts.DriverName))
-			Expect(status.Data).NotTo(BeNil())
-			Expect(string(status.Data.Raw)).To(ContainSubstring(`"netAttachDefName":"test-net"`))
-			Expect(claim.Status.Devices).To(BeEmpty())
-		})
-	})
-
-	Context("applyConfigOnDevice", func() {
-		It("should return error when device not found", func() {
-			m := &Manager{
-				allocatable: drasriovtypes.AllocatableDevices{},
-			}
-
-			config := &configapi.VfConfig{
-				NetAttachDefName: "test-net",
-			}
-
-			claim := &resourceapi.ResourceClaim{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "test-claim",
-					Namespace: "test-ns",
-				},
-			}
-
-			result := &resourceapi.DeviceRequestAllocationResult{
-				Device: "nonexistent",
-			}
-
-			ifNameIndex := 0
-			_, err := applyTestDeviceConfig(context.Background(), m, &ifNameIndex, claim, config, result)
-			Expect(err).To(HaveOccurred())
-			Expect(err.Error()).To(ContainSubstring("device nonexistent not found"))
-		})
-
-		It("should use custom namespace from config", func() {
-			netAttachDef := &netattdefv1.NetworkAttachmentDefinition{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "test-net",
-					Namespace: "custom-ns",
-				},
-				Spec: netattdefv1.NetworkAttachmentDefinitionSpec{
-					Config: `{"cniVersion":"0.3.1","type":"sriov"}`,
-				},
-			}
-
-			m := newTestManagerWithK8sClient(netAttachDef)
-			m.defaultInterfacePrefix = "net"
-			m.allocatable = drasriovtypes.AllocatableDevices{
-				"device1": resourceapi.Device{
-					Name: "device1",
-					Attributes: map[resourceapi.QualifiedName]resourceapi.DeviceAttribute{
-						consts.AttributePciAddress: {
-							StringValue: new("0000:01:00.1"),
-						},
-					},
-				},
-			}
-
-			config := &configapi.VfConfig{
-				NetAttachDefName:      "test-net",
-				NetAttachDefNamespace: "custom-ns",
-			}
-
-			claim := &resourceapi.ResourceClaim{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "test-claim",
-					Namespace: "test-ns",
-					UID:       "claim-uid",
-				},
-				Status: resourceapi.ResourceClaimStatus{
-					ReservedFor: []resourceapi.ResourceClaimConsumerReference{
-						{UID: "pod-uid"},
-					},
-				},
-			}
-
-			result := &resourceapi.DeviceRequestAllocationResult{
-				Device:  "device1",
-				Request: "req1",
-				Pool:    "pool1",
-			}
-
-			mockHost.EXPECT().BindDeviceDriver("0000:01:00.1", config).Return("", nil)
-
-			ifNameIndex := 0
-			preparedDevice, err := applyTestDeviceConfig(context.Background(), m, &ifNameIndex, claim, config, result)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(preparedDevice).NotTo(BeNil())
-			Expect(preparedDevice.PciAddress).To(Equal("0000:01:00.1"))
-			Expect(preparedDevice.IfName).To(Equal("net0"))
-		})
-
-		DescribeTable("iommufd CDI device nodes",
-			func(iommuAvailable bool, cdevReturn string, expectCdevCall, expectCdev, expectIommu bool) {
-				m := &Manager{
-					allocatable: drasriovtypes.AllocatableDevices{
-						"device1": {
-							Name: "device1",
-							Attributes: map[resourceapi.QualifiedName]resourceapi.DeviceAttribute{
-								consts.AttributePciAddress: {StringValue: new("0000:01:00.1")},
-							},
-						},
-					},
-					configurationMode: string(consts.ConfigurationModeMultus),
-					iommuAvailable:    iommuAvailable,
-				}
-				config := &configapi.VfConfig{
-					Driver: "vfio-pci",
-				}
-				claim := &resourceapi.ResourceClaim{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      "test-claim",
-						Namespace: "test-ns",
-						UID:       "claim-uid",
-					},
-					Status: resourceapi.ResourceClaimStatus{
-						ReservedFor: []resourceapi.ResourceClaimConsumerReference{
-							{UID: "pod-uid"},
-						},
-					},
-				}
-				result := &resourceapi.DeviceRequestAllocationResult{
-					Device:  "device1",
-					Request: "req1",
-					Pool:    "pool1",
-				}
-
-				mockHost.EXPECT().BindDeviceDriver("0000:01:00.1", config).Return("ixgbevf", nil)
-				mockHost.EXPECT().GetVFIODeviceFile("0000:01:00.1").Return("/dev/vfio/1", "/dev/vfio/1", nil)
-				// GetVFIOCdevPath is only consulted when iommuAvailable is true: the cdev
-				// is not useful to a workload without /dev/iommu, so it is not even
-				// probed for otherwise.
-				if expectCdevCall {
-					mockHost.EXPECT().GetVFIOCdevPath("0000:01:00.1").Return(cdevReturn, nil)
-				}
-
-				ifNameIndex := 0
-				preparedDevice, err := applyTestDeviceConfig(context.Background(), m, &ifNameIndex, claim, config, result)
-				Expect(err).NotTo(HaveOccurred())
-				Expect(preparedDevice).NotTo(BeNil())
-
-				edits := preparedDevice.ContainerEdits.ContainerEdits
-				devicePaths := []string{}
-				for _, dev := range edits.DeviceNodes {
-					devicePaths = append(devicePaths, dev.Path)
-				}
-				// Legacy VFIO group nodes are unconditional: they coexist alongside the
-				// iommufd cdev/iommu nodes whenever the latter are present.
-				Expect(devicePaths).To(ContainElement("/dev/vfio/1"))
-				Expect(devicePaths).To(ContainElement("/dev/vfio/vfio"))
-				if expectCdev {
-					Expect(devicePaths).To(ContainElement("/dev/vfio/devices/vfio0"))
-				} else {
-					Expect(devicePaths).NotTo(ContainElement("/dev/vfio/devices/vfio0"))
-				}
-				if expectIommu {
-					Expect(devicePaths).To(ContainElement("/dev/iommu"))
-				} else {
-					Expect(devicePaths).NotTo(ContainElement("/dev/iommu"))
-				}
+		m.configurationMode = string(mode)
+		var err error
+		m.cdi, err = cdi.NewHandler(GinkgoT().TempDir())
+		Expect(err).NotTo(HaveOccurred())
+		m.allocatable = drasriovtypes.AllocatableDevices{}
+		claim := &resourceapi.ResourceClaim{ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: "claim", UID: "claim-uid"},
+			Status: resourceapi.ResourceClaimStatus{
+				Allocation:  &resourceapi.AllocationResult{},
+				ReservedFor: []resourceapi.ResourceClaimConsumerReference{{UID: "pod-uid"}},
 			},
-			Entry("iommu and cdev both available: cdev, /dev/iommu, and legacy vfio all present together", true, "/dev/vfio/devices/vfio0", true, true, true),
-			Entry("iommu unavailable: cdev is never probed for, only legacy vfio present", false, "", false, false, false),
-			Entry("iommu available but cdev not found (legacy kernel without vfio-dev sysfs entry): only /dev/iommu and legacy vfio present", true, "", true, false, true),
-		)
+		}
+		for i, nadName := range []string{network, "missing-rail"} {
+			name, pci := fmt.Sprintf("device%d", i), fmt.Sprintf("0000:01:00.%d", i+1)
+			m.allocatable[name] = resourceapi.Device{Name: name, Attributes: map[resourceapi.QualifiedName]resourceapi.DeviceAttribute{
+				consts.AttributePciAddress:         {StringValue: new(pci)},
+				consts.AttributeMultusDeviceID:     {StringValue: new(pci)},
+				consts.AttributeMultusResourceName: {StringValue: new(resource)},
+				consts.AttributeNetAttachDefName:   {StringValue: new(nadName)},
+			}}
+			claim.Status.Allocation.Devices.Results = append(claim.Status.Allocation.Devices.Results,
+				resourceapi.DeviceRequestAllocationResult{Driver: consts.DriverName, Pool: "pool", Device: name, Request: name})
+		}
+		config := configapi.DefaultVfConfig()
+		config.Driver = "vfio-pci"
+		raw, err := json.Marshal(config)
+		Expect(err).NotTo(HaveOccurred())
+		claim.Status.Allocation.Devices.Config = []resourceapi.DeviceAllocationConfiguration{{
+			Source:   resourceapi.AllocationConfigSourceClass,
+			Requests: []string{claim.Status.Allocation.Devices.Results[0].Request},
+			DeviceConfiguration: resourceapi.DeviceConfiguration{Opaque: &resourceapi.OpaqueDeviceConfiguration{
+				Driver: consts.DriverName, Parameters: runtime.RawExtension{Raw: raw},
+			}},
+		}}
 
-		It("restores the original driver when VFIO cdev lookup fails", func() {
-			m := &Manager{
-				allocatable: drasriovtypes.AllocatableDevices{
-					"device1": {
-						Name: "device1",
-						Attributes: map[resourceapi.QualifiedName]resourceapi.DeviceAttribute{
-							consts.AttributePciAddress: {StringValue: new("0000:01:00.1")},
-						},
-					},
-				},
-				configurationMode: string(consts.ConfigurationModeMultus),
-				iommuAvailable:    true,
-			}
-			config := &configapi.VfConfig{
-				Driver: "vfio-pci",
-			}
-			claim := &resourceapi.ResourceClaim{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "test-claim",
-					Namespace: "test-ns",
-					UID:       "claim-uid",
-				},
-				Status: resourceapi.ResourceClaimStatus{
-					ReservedFor: []resourceapi.ResourceClaimConsumerReference{
-						{UID: "pod-uid"},
-					},
-				},
-			}
-			result := &resourceapi.DeviceRequestAllocationResult{
-				Device:  "device1",
-				Request: "req1",
-				Pool:    "pool1",
-			}
-
-			mockHost.EXPECT().BindDeviceDriver("0000:01:00.1", config).Return("ixgbevf", nil)
-			mockHost.EXPECT().GetVFIODeviceFile("0000:01:00.1").Return("/dev/vfio/1", "/dev/vfio/1", nil)
-			mockHost.EXPECT().GetVFIOCdevPath("0000:01:00.1").Return("", fmt.Errorf("multiple cdev entries"))
-			mockHost.EXPECT().RestoreDeviceDriver("0000:01:00.1", "ixgbevf").Return(nil)
-
-			ifNameIndex := 0
-			_, err := applyTestDeviceConfig(context.Background(), m, &ifNameIndex, claim, config, result)
-			Expect(err).To(HaveOccurred())
-			Expect(err.Error()).To(ContainSubstring("error getting VFIO cdev"))
-		})
-
-		It("restores the original driver when VFIO file lookup fails", func() {
-			m := &Manager{
-				allocatable: drasriovtypes.AllocatableDevices{
-					"device1": {
-						Name: "device1",
-						Attributes: map[resourceapi.QualifiedName]resourceapi.DeviceAttribute{
-							consts.AttributePciAddress: {StringValue: new("0000:01:00.1")},
-						},
-					},
-				},
-				configurationMode: string(consts.ConfigurationModeMultus),
-			}
-			config := &configapi.VfConfig{
-				Driver: "vfio-pci",
-			}
-			claim := &resourceapi.ResourceClaim{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "test-claim",
-					Namespace: "test-ns",
-					UID:       "claim-uid",
-				},
-				Status: resourceapi.ResourceClaimStatus{
-					ReservedFor: []resourceapi.ResourceClaimConsumerReference{
-						{UID: "pod-uid"},
-					},
-				},
-			}
-			result := &resourceapi.DeviceRequestAllocationResult{
-				Device:  "device1",
-				Request: "req1",
-				Pool:    "pool1",
-			}
-
-			mockHost.EXPECT().BindDeviceDriver("0000:01:00.1", config).Return("ixgbevf", nil)
-			mockHost.EXPECT().GetVFIODeviceFile("0000:01:00.1").Return("", "", fmt.Errorf("vfio lookup failed"))
-			mockHost.EXPECT().RestoreDeviceDriver("0000:01:00.1", "ixgbevf").Return(nil)
-
-			ifNameIndex := 0
-			_, err := applyTestDeviceConfig(context.Background(), m, &ifNameIndex, claim, config, result)
-			Expect(err).To(HaveOccurred())
-			Expect(err.Error()).To(ContainSubstring("error getting VFIO device file"))
-		})
-	})
+		mockHost.EXPECT().GetDriverByBusAndDevice(gomock.Any()).Return("iavf", nil).Times(2)
+		var binds []string
+		mockHost.EXPECT().BindDeviceDriver(gomock.Any(), gomock.Any()).DoAndReturn(func(pci string, _ *configapi.VfConfig) (string, error) {
+			binds = append(binds, pci)
+			return "iavf", nil
+		}).AnyTimes()
+		_, err = m.resolveReservation(ctx, claim)
+		Expect(err).To(MatchError(ContainSubstring("missing-rail")))
+		Expect(binds).To(BeEmpty(), "a later NAD failure must occur before the first bind")
+	},
+		Entry("in STANDALONE", consts.ConfigurationModeStandalone),
+		Entry("in MULTUS", consts.ConfigurationModeMultus),
+	)
 
 	Context("UpdatePolicyDevices", func() {
 		It("advertises devices present in the map and applies attributes", func() {
@@ -1403,7 +1406,7 @@ var _ = Describe("Manager", Serial, func() {
 				},
 			}
 
-			deviceNodes, envs, err := manager.handleRDMADevice(context.Background(), nonRdmaDevice, "0000:08:00.1", "device-1")
+			deviceNodes, envs, err := manager.handleRDMADevice(context.Background(), nonRdmaDevice.Attributes[consts.AttributeRDMACapable].BoolValue, "0000:08:00.1", "device-1")
 			Expect(err).NotTo(HaveOccurred())
 			Expect(deviceNodes).To(BeEmpty())
 			Expect(envs).To(BeEmpty())
@@ -1452,7 +1455,7 @@ var _ = Describe("Manager", Serial, func() {
 				"/dev/infiniband/rdma_cm",
 			}, nil)
 
-			deviceNodes, envs, err := manager.handleRDMADevice(context.Background(), deviceInfo, pciAddress, deviceName)
+			deviceNodes, envs, err := manager.handleRDMADevice(context.Background(), deviceInfo.Attributes[consts.AttributeRDMACapable].BoolValue, pciAddress, deviceName)
 
 			Expect(err).ToNot(HaveOccurred())
 			Expect(deviceNodes).To(HaveLen(4))
@@ -1483,7 +1486,7 @@ var _ = Describe("Manager", Serial, func() {
 
 			mockHost.EXPECT().GetRDMADevicesForPCI(pciAddress).Return([]string{"mlx5_0", "mlx5_1"})
 
-			deviceNodes, envs, err := manager.handleRDMADevice(context.Background(), deviceInfo, pciAddress, deviceName)
+			deviceNodes, envs, err := manager.handleRDMADevice(context.Background(), deviceInfo.Attributes[consts.AttributeRDMACapable].BoolValue, pciAddress, deviceName)
 
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("expected exactly one RDMA device"))
@@ -1501,7 +1504,7 @@ var _ = Describe("Manager", Serial, func() {
 				},
 			}
 
-			deviceNodes, envs, err := manager.handleRDMADevice(context.Background(), deviceInfo, pciAddress, deviceName)
+			deviceNodes, envs, err := manager.handleRDMADevice(context.Background(), deviceInfo.Attributes[consts.AttributeRDMACapable].BoolValue, pciAddress, deviceName)
 
 			Expect(err).ToNot(HaveOccurred())
 			Expect(deviceNodes).To(BeEmpty())
@@ -1520,7 +1523,7 @@ var _ = Describe("Manager", Serial, func() {
 
 			mockHost.EXPECT().GetRDMADevicesForPCI(pciAddress).Return([]string{})
 
-			deviceNodes, envs, err := manager.handleRDMADevice(context.Background(), deviceInfo, pciAddress, deviceName)
+			deviceNodes, envs, err := manager.handleRDMADevice(context.Background(), deviceInfo.Attributes[consts.AttributeRDMACapable].BoolValue, pciAddress, deviceName)
 
 			Expect(err).NotTo(HaveOccurred())
 			Expect(deviceNodes).To(BeNil())
@@ -1541,7 +1544,7 @@ var _ = Describe("Manager", Serial, func() {
 			mockHost.EXPECT().GetRDMADevicesForPCI(pciAddress).Return([]string{rdmaDeviceName})
 			mockHost.EXPECT().GetRDMACharDevices(rdmaDeviceName).Return(nil, fmt.Errorf("failed to get char devices"))
 
-			deviceNodes, envs, err := manager.handleRDMADevice(context.Background(), deviceInfo, pciAddress, deviceName)
+			deviceNodes, envs, err := manager.handleRDMADevice(context.Background(), deviceInfo.Attributes[consts.AttributeRDMACapable].BoolValue, pciAddress, deviceName)
 
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("failed to get char devices"))
@@ -1563,7 +1566,7 @@ var _ = Describe("Manager", Serial, func() {
 			mockHost.EXPECT().GetRDMADevicesForPCI(pciAddress).Return([]string{rdmaDeviceName})
 			mockHost.EXPECT().GetRDMACharDevices(rdmaDeviceName).Return([]string{}, nil)
 
-			deviceNodes, envs, err := manager.handleRDMADevice(context.Background(), deviceInfo, pciAddress, deviceName)
+			deviceNodes, envs, err := manager.handleRDMADevice(context.Background(), deviceInfo.Attributes[consts.AttributeRDMACapable].BoolValue, pciAddress, deviceName)
 
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("no RDMA character devices found"))
@@ -1601,16 +1604,12 @@ var _ = Describe("Manager", Serial, func() {
 				},
 			}
 			cfg := &configapi.VfConfig{NetAttachDefName: "nad1"} // should be ignored in MULTUS
-			ifIndex := 0
 			res := &resourceapi.DeviceRequestAllocationResult{Device: "devA", Pool: "pool1", Request: "req1"}
-			mockHost.EXPECT().BindDeviceDriver("0000:00:00.1", cfg).Return("", nil)
+			mockHost.EXPECT().GetDriverByBusAndDevice("0000:00:00.1").Return("iavf", nil)
 
-			pd, err := applyTestDeviceConfig(context.Background(), s, &ifIndex, claim, cfg, res)
-			Expect(err).ToNot(HaveOccurred())
+			pd := resolveTestVF(context.Background(), s, claim, cfg, *res)
 			Expect(pd).ToNot(BeNil())
-			// ifName should remain empty and index unchanged
 			Expect(pd.IfName).To(Equal(""))
-			Expect(ifIndex).To(Equal(0))
 			// NetAttachDefConfig should be empty
 			Expect(pd.NetAttachDefConfig).To(BeEmpty())
 		})
@@ -1648,15 +1647,15 @@ var _ = Describe("Manager", Serial, func() {
 					ReservedFor: []resourceapi.ResourceClaimConsumerReference{{UID: k8stypes.UID("poduid-1")}},
 				},
 			}
-			cfg := &configapi.VfConfig{NetAttachDefName: configuredName, NetAttachDefNamespace: "fabric"}
-			ifIndex := 0
+			cfg := &configapi.VfConfig{NetAttachDefName: configuredName}
+			if configuredName != "" {
+				cfg.NetAttachDefNamespace = "fabric"
+			}
 			res := &resourceapi.DeviceRequestAllocationResult{Device: "devA", Pool: "pool1", Request: "req1"}
-			mockHost.EXPECT().BindDeviceDriver("0000:00:00.1", cfg).Return("", nil)
+			mockHost.EXPECT().GetDriverByBusAndDevice("0000:00:00.1").Return("iavf", nil)
 
-			pd, err := applyTestDeviceConfig(context.Background(), s, &ifIndex, claim, cfg, res)
-			Expect(err).ToNot(HaveOccurred())
+			pd := resolveTestVF(context.Background(), s, claim, cfg, *res)
 			Expect(pd).ToNot(BeNil())
-			Expect(pd.IfName).To(Equal("vfnet0"))
 			Expect(pd.NetAttachDefConfig).To(ContainSubstring(fmt.Sprintf(`"name":%q`, wantNamespace+"-"+want)))
 			Expect(pd.NetAttachDefConfig).To(ContainSubstring("0000:00:00.1"))
 			Expect(pd.ContainerEdits.Env).To(ContainElement("SRIOVNETWORK_NET_ATTACH_DEF_NAME=" + want))
@@ -1778,16 +1777,14 @@ var _ = Describe("Multus network mappings", func() {
 			cfg.NetAttachDefNamespace = "fabric"
 		}
 
-		mock.EXPECT().BindDeviceDriver(pci, cfg).Return("iavf", nil)
+		mock.EXPECT().GetDriverByBusAndDevice(pci).Return("iavf", nil)
 		mock.EXPECT().GetVFIODeviceFile(pci).Return("/dev/vfio/1", "/dev/vfio/1", nil)
 
 		claim := &resourceapi.ResourceClaim{
 			ObjectMeta: metav1.ObjectMeta{Name: "claim", Namespace: "tenant", UID: "claim"},
 			Status:     resourceapi.ResourceClaimStatus{ReservedFor: []resourceapi.ResourceClaimConsumerReference{{Resource: "pods", UID: "pod"}}},
 		}
-		ifNameIndex := 0
-		prepared, err := applyTestDeviceConfig(ctx, m, &ifNameIndex, claim, cfg, &resourceapi.DeviceRequestAllocationResult{Device: "vf", Request: "req1", Pool: "pool1"})
-		Expect(err).NotTo(HaveOccurred())
+		prepared := resolveTestVF(ctx, m, claim, cfg, resourceapi.DeviceRequestAllocationResult{Device: "vf", Request: "req1", Pool: "pool1"})
 		// The automatic network is resolved despite the userspace driver, and the
 		// claim's CDI spec still carries the VFIO device nodes for the container.
 		if wantNAD == "" {
@@ -1916,3 +1913,123 @@ var _ = Describe("Multus network mappings", func() {
 })
 
 func strPtr(s string) *string { return &s }
+
+// The child uses a file as the simulated VF's driver and exits without closing
+// bbolt after the bind. The parent then recovers the claim from disk.
+
+var _ = Describe("VF bind recovery", func() {
+	It("recovers a reservation after abrupt exit following VF bind", func() {
+		const childDir = "DRA_TEST_EXIT_AFTER_BIND_DIR"
+		const exitAfterBind = 23
+		const pci = "0000:01:00.1"
+		claim := kubeletplugin.NamespacedObject{
+			NamespacedName: k8stypes.NamespacedName{Namespace: "default", Name: "network"},
+			UID:            "claim-a",
+		}
+		if dir := os.Getenv(childDir); dir != "" {
+			store, err := preparedstate.Open(filepath.Join(dir, "prepared-state.db"))
+			Expect(err).NotTo(HaveOccurred())
+			driverPath := filepath.Join(dir, "vf-driver")
+			mockHost := mock_host.NewMockInterface(gomock.NewController(GinkgoT()))
+			_ = host.GetHelpers() // Initialize the singleton before replacing it in the child.
+			host.Helpers = mockHost
+			mockHost.EXPECT().BindDeviceDriver(pci, gomock.Any()).DoAndReturn(func(_ string, cfg *configapi.VfConfig) (string, error) {
+				before, err := os.ReadFile(driverPath)
+				if err != nil {
+					return "", err
+				}
+				return string(before), os.WriteFile(driverPath, []byte(cfg.Driver), 0600)
+			})
+			record, err := store.Get(claim.UID)
+			Expect(err).NotTo(HaveOccurred())
+			Expect((&Manager{}).ApplyReservedBindings(store, record.Snapshot())).To(Succeed())
+			os.Exit(exitAfterBind)
+		}
+
+		dir := GinkgoT().TempDir()
+		path := filepath.Join(dir, "prepared-state.db")
+		db, err := bolt.Open(path, 0600, nil)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(db.Update(func(tx *bolt.Tx) error {
+			_, err := tx.CreateBucket([]byte("claims"))
+			return err
+		})).NotTo(HaveOccurred())
+		Expect(db.Close()).To(Succeed())
+		store, err := preparedstate.Open(path)
+		Expect(err).NotTo(HaveOccurred())
+		devices := drasriovtypes.PreparedDevices{{PciAddress: pci, Config: &configapi.VfConfig{Driver: "vfio-pci"},
+			OriginalDriver: "iavf", OriginalDriverInspected: true,
+			DeviceAttributes:   map[string]resourceapi.DeviceAttribute{consts.AttributePciAddress: {StringValue: new(pci)}},
+			MultusResourceName: "example.com/net", MultusDeviceID: "vf-one"}}
+		devices[0].Device.DeviceName = "vf-one"
+		Expect(store.Reserve(testReservationIdentity, claim, "pod-a", devices)).To(Succeed())
+		Expect(store.Close()).To(Succeed())
+		driverPath := filepath.Join(dir, "vf-driver")
+		Expect(os.WriteFile(driverPath, []byte("iavf"), 0600)).To(Succeed())
+		cmd := exec.Command(os.Args[0], "-test.run=^TestDeviceState$", "-ginkgo.focus=recovers a reservation after abrupt exit following VF bind")
+		cmd.Env = append(os.Environ(), childDir+"="+dir)
+		out, err := cmd.CombinedOutput()
+		var exit *exec.ExitError
+		Expect(errors.As(err, &exit)).To(BeTrue(), string(out))
+		Expect(exit.ExitCode()).To(Equal(exitAfterBind))
+		binding, err := os.ReadFile(driverPath)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(string(binding)).To(Equal("vfio-pci"))
+
+		reopened, err := preparedstate.Open(path)
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(reopened.Close)
+		record, err := reopened.Get(claim.UID)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(record.Phase).To(Equal(preparedstate.Preparing))
+		Expect(record.Devices).To(HaveLen(1))
+		original, known := record.Devices[0].OriginalBinding()
+		Expect(known).To(BeTrue())
+		Expect(original).To(Equal("iavf"))
+
+		other := claim
+		other.UID, other.Name = "claim-b", "other"
+		Expect(reopened.Reserve(testReservationIdentity, other, "pod-b", devices)).To(MatchError(preparedstate.ErrDeviceInUse))
+
+		recoveryHost := mock_host.NewMockInterface(gomock.NewController(GinkgoT()))
+		previousHost := host.GetHelpers()
+		host.Helpers = recoveryHost
+		DeferCleanup(func() { host.Helpers = previousHost })
+		manager := &Manager{}
+		stale := *record
+		stale.Incarnation = "stale"
+		Expect(manager.ApplyReservedBindings(reopened, stale.Snapshot())).To(MatchError(preparedstate.ErrStalePreparation))
+		// A repeat bind observes the target driver that the child already applied.
+		recoveryHost.EXPECT().BindDeviceDriver(pci, record.Devices[0].Config).Return(string(binding), nil)
+		Expect(manager.ApplyReservedBindings(reopened, record.Snapshot())).To(Succeed())
+		after, err := reopened.Get(claim.UID)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(after.Devices[0].OriginalDriver).To(Equal("iavf"))
+		Expect(after.Phase).To(Equal(preparedstate.Preparing))
+
+		specDir := GinkgoT().TempDir()
+		manager.cdi, err = cdi.NewHandler(specDir)
+		Expect(err).NotTo(HaveOccurred())
+		saveErr := errors.New("device-info write failed")
+		files := &fakeDeviceInfoUtils{saveErrs: []error{saveErr}}
+		manager.deviceInfoStore = files
+		finish := func() error {
+			return manager.FinishReservedPrepare(context.Background(), reopened, record.Snapshot())
+		}
+		recoveryHost.EXPECT().GetRDMADevicesForPCI(pci).Return(nil).Times(2)
+		Expect(finish()).To(MatchError(saveErr))
+		pending, err := reopened.Get(claim.UID)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(pending.Phase).To(Equal(preparedstate.Preparing))
+		Expect(pending.Revision).To(Equal(record.Revision))
+		recoveryHost.EXPECT().GetVFIODeviceFile(pci).Return("/dev/vfio/7", "/dev/vfio/7", nil)
+		Expect(finish()).To(Succeed())
+		entries, err := os.ReadDir(specDir)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(entries).To(HaveLen(2))
+		completed, err := reopened.Get(claim.UID)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(completed.Phase).To(Equal(preparedstate.Prepared))
+		Expect(completed.Revision).To(Equal(record.Revision + 1))
+	})
+})

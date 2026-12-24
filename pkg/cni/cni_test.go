@@ -2,41 +2,15 @@ package cni_test
 
 import (
 	"bytes"
-	"context"
 	"os"
 
-	"github.com/containerd/nri/pkg/api"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
 	"github.com/k8snetworkplumbingwg/dra-driver-sriov/pkg/cni"
-	"github.com/k8snetworkplumbingwg/dra-driver-sriov/pkg/types"
 )
 
 var _ = Describe("CNI", func() {
-	var (
-		runtime *cni.Runtime
-		ctx     context.Context
-		pod     *api.PodSandbox
-		netNS   string
-	)
-
-	BeforeEach(func() {
-		ctx = context.Background()
-
-		// Create runtime
-		runtime = cni.New("test-driver", []string{"/opt/cni/bin"})
-
-		pod = &api.PodSandbox{
-			Id:        "test-container-id",
-			Name:      "test-pod",
-			Namespace: "test-namespace",
-			Uid:       "test-pod-uid",
-		}
-
-		netNS = "/proc/12345/ns/net"
-	})
-
 	Context("New", func() {
 		It("should create runtime with correct configuration", func() {
 			driverName := "test-driver"
@@ -62,56 +36,6 @@ var _ = Describe("CNI", func() {
 
 			Expect(runtime).NotTo(BeNil())
 			Expect(runtime.DriverName).To(Equal("test-driver"))
-		})
-	})
-
-	Context("AttachNetwork", func() {
-		It("should handle invalid CNI configuration parsing", func() {
-			invalidConfig := &types.PreparedDevice{
-				IfName:             "net1",
-				NetAttachDefConfig: `invalid json`,
-			}
-
-			_, _, err := runtime.AttachNetwork(ctx, pod, netNS, invalidConfig)
-
-			Expect(err).To(HaveOccurred())
-			Expect(err.Error()).To(ContainSubstring("failed to GetCNIConfigFromSpec"))
-		})
-
-		It("should handle empty network attachment definition", func() {
-			emptyConfig := &types.PreparedDevice{
-				IfName:             "net1",
-				NetAttachDefConfig: `{}`,
-			}
-
-			_, _, err := runtime.AttachNetwork(ctx, pod, netNS, emptyConfig)
-
-			Expect(err).To(HaveOccurred())
-		})
-	})
-
-	Context("DetachNetwork", func() {
-		It("should handle invalid CNI configuration parsing", func() {
-			invalidConfig := &types.PreparedDevice{
-				IfName:             "net1",
-				NetAttachDefConfig: `invalid json`,
-			}
-
-			err := runtime.DetachNetwork(ctx, pod, netNS, invalidConfig)
-
-			Expect(err).To(HaveOccurred())
-			Expect(err.Error()).To(ContainSubstring("failed to GetCNIConfigFromSpec"))
-		})
-
-		It("should handle empty network attachment definition", func() {
-			emptyConfig := &types.PreparedDevice{
-				IfName:             "net1",
-				NetAttachDefConfig: `{}`,
-			}
-
-			err := runtime.DetachNetwork(ctx, pod, netNS, emptyConfig)
-
-			Expect(err).To(HaveOccurred())
 		})
 	})
 
@@ -170,23 +94,6 @@ var _ = Describe("CNI", func() {
 				// Should return error for empty plugin name
 				Expect(err).To(HaveOccurred())
 			})
-		})
-	})
-
-	// Note: cniResultToNetworkData function is internal and tested indirectly through AttachNetwork
-
-	Context("Integration scenarios", func() {
-		It("should handle multiple device configurations", func() {
-			// Test that we can create multiple devices with different configurations
-			devices := []*types.PreparedDevice{
-				{IfName: "net1", NetAttachDefConfig: `{"type":"invalid","name":"test1"}`},
-				{IfName: "net2", NetAttachDefConfig: `{"type":"invalid","name":"test2"}`},
-			}
-
-			for _, device := range devices {
-				_, _, err := runtime.AttachNetwork(ctx, pod, netNS, device)
-				Expect(err).To(HaveOccurred()) // Expected to fail due to invalid config
-			}
 		})
 	})
 })

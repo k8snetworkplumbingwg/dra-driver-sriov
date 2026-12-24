@@ -34,12 +34,15 @@ import (
 	drapb "k8s.io/kubelet/pkg/apis/dra/v1beta1"
 	registerapi "k8s.io/kubelet/pkg/apis/pluginregistration/v1"
 
-	"github.com/k8snetworkplumbingwg/dra-driver-sriov/pkg/types"
-
 	"github.com/k8snetworkplumbingwg/dra-driver-sriov/pkg/consts"
+	"github.com/k8snetworkplumbingwg/dra-driver-sriov/pkg/preparedstate"
+	"github.com/k8snetworkplumbingwg/dra-driver-sriov/pkg/types"
 )
 
+const readinessService = "readiness"
+
 type Healthcheck struct {
+	store *preparedstate.Store
 	grpc_health_v1.UnimplementedHealthServer
 
 	server *grpc.Server
@@ -49,7 +52,7 @@ type Healthcheck struct {
 	draClient drapb.DRAPluginClient
 }
 
-func startHealthcheck(ctx context.Context, config *types.Config) (*Healthcheck, error) {
+func startHealthcheck(ctx context.Context, config *types.Config, store *preparedstate.Store) (*Healthcheck, error) {
 	log := klog.FromContext(ctx)
 
 	port := config.Flags.HealthcheckPort
@@ -93,6 +96,7 @@ func startHealthcheck(ctx context.Context, config *types.Config) (*Healthcheck, 
 
 	server := grpc.NewServer()
 	healthcheck := &Healthcheck{
+		store:     store,
 		server:    server,
 		regClient: registerapi.NewRegistrationClient(regConn),
 		draClient: drapb.NewDRAPluginClient(draConn),
@@ -123,7 +127,7 @@ func (h *Healthcheck) Stop(logger klog.Logger) {
 func (h *Healthcheck) Check(ctx context.Context, req *grpc_health_v1.HealthCheckRequest) (*grpc_health_v1.HealthCheckResponse, error) {
 	log := klog.FromContext(ctx)
 
-	knownServices := map[string]struct{}{"": {}, "liveness": {}}
+	knownServices := map[string]struct{}{"": {}, "liveness": {}, readinessService: {}}
 	if _, known := knownServices[req.GetService()]; !known {
 		return nil, status.Error(codes.NotFound, "unknown service")
 	}
@@ -132,6 +136,11 @@ func (h *Healthcheck) Check(ctx context.Context, req *grpc_health_v1.HealthCheck
 		Status: grpc_health_v1.HealthCheckResponse_NOT_SERVING,
 	}
 
+	if req.GetService() == readinessService && h.store != nil {
+		if err := h.store.Ready(); err != nil {
+			return status, nil
+		}
+	}
 	info, err := h.regClient.GetInfo(ctx, &registerapi.InfoRequest{})
 	if err != nil {
 		log.Error(err, "failed to call GetInfo")

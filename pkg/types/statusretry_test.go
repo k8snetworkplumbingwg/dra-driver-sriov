@@ -122,7 +122,7 @@ var _ = Describe("UpdateClaimStatusWithRetry", func() {
 		})
 	}
 
-	It("stops conflict-only retries when the cleanup context ends", func(ctx SpecContext) {
+	It("stops conflict retries when the context ends", func(ctx SpecContext) {
 		fake := k8sfake.NewSimpleClientset(newClaim())
 		cleanupCtx, cancel := context.WithCancel(ctx)
 		defer cancel()
@@ -136,7 +136,7 @@ var _ = Describe("UpdateClaimStatusWithRetry", func() {
 			return true, nil, apierrors.NewConflict(gr, claimName, errors.New("conflict during cleanup"))
 		})
 
-		err := types.UpdateClaimStatusWithConflictRetry(cleanupCtx, fake.ResourceV1().ResourceClaims(namespace), claimName, claimUID, upsert(ownDevice("dev-a", `{"vf":1}`)))
+		err := types.UpdateClaimStatusWithRetry(cleanupCtx, fake.ResourceV1().ResourceClaims(namespace), claimName, claimUID, wait.Backoff{Steps: 3}, upsert(ownDevice("dev-a", `{"vf":1}`)))
 		Expect(err).To(MatchError(context.Canceled))
 		Expect(updates).To(Equal(1))
 	})

@@ -420,11 +420,15 @@ func (h *Host) BindDeviceDriver(pciAddress string, config *configapi.VfConfig) (
 	return currentDriver, nil
 }
 
-// RestoreDeviceDriver restores a device to its original driver
+// RestoreDeviceDriver restores a known binding. An empty name means the VF was unbound.
 func (h *Host) RestoreDeviceDriver(pciAddress string, originalDriver string) error {
 	if originalDriver == "" {
-		h.log.V(2).Info("RestoreDeviceDriver(): no original driver, binding to default", "device", pciAddress)
-		return h.BindDefaultDriver(pciAddress)
+		if err := h.UnbindDriverByBusAndDevice(pciAddress); err != nil {
+			return err
+		}
+		// A bind may have stopped after setting driver_override, even if
+		// no driver ever attached. Cleanup must retry a failed reset too.
+		return h.setDriverOverride(pciAddress, "")
 	}
 
 	h.log.V(2).Info("RestoreDeviceDriver(): restoring device to original driver", "device", pciAddress, "driver", originalDriver)
@@ -508,12 +512,16 @@ func (h *Host) UnbindDriverByBusAndDevice(device string) error {
 	return h.unbindDriver(device, driver)
 }
 
-// GetDriverByBusAndDevice returns driver for device on the bus
+// GetDriverByBusAndDevice returns the bound driver. An existing device
+// without a driver link is unbound. A missing device is an inspection error.
 func (h *Host) GetDriverByBusAndDevice(device string) (string, error) {
 	driverLink := buildSysBusPciPath(device, "driver")
 	driverInfo, err := os.Readlink(driverLink)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
+			if _, err := os.Stat(buildSysBusPciPath(device, "")); err != nil {
+				return "", fmt.Errorf("inspect PCI device %s: %w", device, err)
+			}
 			h.log.V(2).Info("GetDriverByBusAndDevice(): driver path for device not exist", "device", device)
 			return "", nil
 		}

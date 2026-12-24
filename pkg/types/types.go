@@ -3,6 +3,7 @@ package types
 import (
 	"encoding/json"
 	"fmt"
+	"regexp"
 
 	resourceapi "k8s.io/api/resource/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -28,19 +29,10 @@ type PreparedDevicesByClaimID map[k8stypes.UID]PreparedDevices
 // PreparedClaimsByPodUID is a map of pod uid to map of claim ID to prepared devices
 type PreparedClaimsByPodUID map[k8stypes.UID]PreparedDevicesByClaimID
 
-type NetworkDataChanStruct struct {
-	PreparedDevice    *PreparedDevice
-	NetworkDeviceData *resourceapi.NetworkDeviceData
-	CNIConfig         map[string]interface{}
-	CNIResult         map[string]interface{}
-	// Seq orders the observations of a device; an update is stale once a later one is recorded.
-	Seq uint64
-	// Checkpointed is set once the observation is saved, so a status retry skips the disk write.
-	Checkpointed bool
-	// Requeues counts how often the update was requeued after a failed claim status write.
-	Requeues int
-}
-type NetworkDataChanStructList []*NetworkDataChanStruct
+var pciAddress = regexp.MustCompile(`(?i)^[0-9a-f]{4}:[0-9a-f]{2}:[01][0-9a-f]\.[0-7]$`)
+
+// IsPCIAddress reports whether address is a full PCI domain:bus:device.function address.
+func IsPCIAddress(address string) bool { return pciAddress.MatchString(address) }
 
 // AddDeviceIDToNetConf adds the deviceID (PCI address) to the netconf
 func AddDeviceIDToNetConf(originalConfig, deviceID string) (string, error) {
@@ -50,7 +42,7 @@ func AddDeviceIDToNetConf(originalConfig, deviceID string) (string, error) {
 		return "", fmt.Errorf("failed to unmarshal existing config: %w", err)
 	}
 	if rawConfig == nil {
-		return "", fmt.Errorf("network configuration must be a JSON object")
+		return "", fmt.Errorf("network configuration must be a JSON object, got null")
 	}
 
 	// Set the deviceID (PCI address)
@@ -78,13 +70,8 @@ type MultusNetwork struct {
 	Namespace string
 }
 
-// DevicePreparation holds the allocation and resolved network inputs for a VF before binding.
+// DevicePreparation holds the resolved network inputs for a VF before binding.
 type DevicePreparation struct {
-	Result                resourceapi.DeviceRequestAllocationResult
-	Device                resourceapi.Device
-	Config                *configapi.VfConfig
-	PCIAddress            string
-	NetAttachDefName      string
 	NetAttachDefRawConfig string
 	MultusNetwork         *MultusNetwork
 	MultusResourceName    string
@@ -107,9 +94,47 @@ type PreparedDevice struct {
 	PodUID             string
 	NetAttachDefConfig string
 	OriginalDriver     string // Store original driver for restoration during unprepare
+	// PreparedDefaultDriver records which kernel driver satisfied a "default" request.
+	PreparedDefaultDriver string `json:",omitempty"`
+	// ReservedRDMADevice freezes the device-info RDMA field before a VF can move namespaces.
+	ReservedRDMADevice *string `json:",omitempty"`
+	// OriginalDriverInspected records a successful check before rebinding.
+	// An empty OriginalDriver then means the VF was unbound. Omit the zero
+	// value so older checkpoint payloads retain their original checksum.
+	OriginalDriverInspected bool `json:",omitempty"`
 	// ShareID is nil for an unshared device; omitempty keeps old checkpoints verifiable.
 	ShareID       *string        `json:",omitempty"`
 	MultusNetwork *MultusNetwork `json:",omitempty"`
+}
+
+// OriginalBinding returns the recorded driver and whether the binding is known.
+// Older records with a driver name already identify a known binding.
+func (p *PreparedDevice) OriginalBinding() (driver string, known bool) {
+	return p.OriginalDriver, p.OriginalDriverInspected || p.OriginalDriver != ""
+}
+
+// NetworkStatus builds the Kubernetes status patch for one observed CNI result.
+// On a marshaling error, callers can still use the network fields.
+func (p *PreparedDevice) NetworkStatus(network *resourceapi.NetworkDeviceData, cniConfig, cniResult map[string]any) (resourceapi.AllocatedDeviceStatus, error) {
+	// ShareID matches a device allocated more than once to its own share.
+	status := resourceapi.AllocatedDeviceStatus{
+		Driver:      consts.DriverName,
+		Pool:        p.Device.PoolName,
+		Device:      p.Device.DeviceName,
+		ShareID:     p.ShareID,
+		NetworkData: network.DeepCopy(),
+	}
+	combined := map[string]any{
+		"vfConfig":  p.Config,
+		"cniConfig": cniConfig,
+		"cniResult": cniResult,
+	}
+	raw, err := json.Marshal(combined)
+	if err != nil {
+		return status, err
+	}
+	status.Data = &runtime.RawExtension{Raw: raw}
+	return status, nil
 }
 
 // AllocatedDeviceStatus returns the device's entry for ResourceClaim.status.devices.
@@ -130,10 +155,7 @@ func (p *PreparedDevice) AllocatedDeviceStatus() (resourceapi.AllocatedDeviceSta
 	return status, nil
 }
 
-func (p *PreparedDevice) ToKubeletPluginDevice(networkData *resourceapi.NetworkDeviceData) kubeletplugin.Device {
-	if networkData == nil {
-		networkData = p.NetworkDeviceData
-	}
+func (p *PreparedDevice) ToKubeletPluginDevice() kubeletplugin.Device {
 	return kubeletplugin.Device{
 		Requests:     p.Device.GetRequestNames(),
 		PoolName:     p.Device.GetPoolName(),
@@ -141,7 +163,7 @@ func (p *PreparedDevice) ToKubeletPluginDevice(networkData *resourceapi.NetworkD
 		CDIDeviceIDs: p.Device.GetCdiDeviceIds(),
 		Metadata: &kubeletplugin.DeviceMetadata{
 			Attributes:  p.MetadataAttributes(),
-			NetworkData: networkData,
+			NetworkData: p.NetworkDeviceData,
 		},
 	}
 }
@@ -166,30 +188,6 @@ type Checkpoint struct {
 type CheckpointV1 struct {
 	PreparedClaimsByPodUID PreparedClaimsByPodUID `json:"preparedClaimsByPodUID,omitempty"`
 	ClaimsPendingCleanup   map[k8stypes.UID]bool  `json:"claimsPendingCleanup,omitempty"`
-}
-
-func NewCheckpoint() *Checkpoint {
-	pc := &Checkpoint{
-		Checksum: 0,
-		V1: &CheckpointV1{
-			PreparedClaimsByPodUID: make(PreparedClaimsByPodUID),
-		},
-	}
-	return pc
-}
-
-func (cp *Checkpoint) MarshalCheckpoint() ([]byte, error) {
-	cp.Checksum = 0
-	out, err := json.Marshal(*cp)
-	if err != nil {
-		return nil, err
-	}
-	cp.Checksum = checksum.New(out)
-	return json.Marshal(*cp)
-}
-
-func (cp *Checkpoint) UnmarshalCheckpoint(data []byte) error {
-	return json.Unmarshal(data, cp)
 }
 
 func (cp *Checkpoint) VerifyChecksum() error {

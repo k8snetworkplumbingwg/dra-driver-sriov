@@ -78,6 +78,28 @@ func data(list []resourceapi.AllocatedDeviceStatus, device string) string {
 	return ""
 }
 
+var _ = Describe("UpsertAllocatedDeviceStatuses", func() {
+	It("replays only entries that still belong to the same allocation", func() {
+		newShare := k8stypes.UID("new-share")
+		sibling := sharedStatus(ownDriver, "pool", "vf1", string(newShare))
+		claim := claimWith(sibling)
+		claim.Status.Allocation = &resourceapi.AllocationResult{Devices: resourceapi.DeviceAllocationResult{
+			Results: []resourceapi.DeviceRequestAllocationResult{
+				{Driver: ownDriver, Pool: "pool", Device: "vf0"},
+				{Driver: ownDriver, Pool: "pool", Device: "vf1", ShareID: &newShare},
+			},
+		}}
+		current := statusWithData(ownDriver, "pool", "vf0", `{"driver":"vfio-pci"}`)
+		replay := types.UpsertAllocatedDeviceStatuses([]resourceapi.AllocatedDeviceStatus{
+			current, sharedStatus(ownDriver, "pool", "vf1", "old-share"),
+			status(ownDriver, "pool", "vf1"), status(ownDriver, "pool", "removed"),
+		})
+		Expect(replay(claim)).To(BeTrue())
+		Expect(claim.Status.Devices).To(Equal([]resourceapi.AllocatedDeviceStatus{sibling, current}))
+		Expect(replay(claim)).To(BeFalse())
+	})
+})
+
 var _ = Describe("UpsertDeviceStatuses", func() {
 	It("keeps an entry another driver wrote during the conflict window", func() {
 		// The latest claim has an entry this driver never saw; only our device is touched.

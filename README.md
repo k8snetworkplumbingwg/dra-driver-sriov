@@ -69,6 +69,19 @@ GOOS=linux GOARCH=amd64 make cmds
 
 ## Deployment
 
+### Upgrade note for the bbolt release
+
+Remove `--prepare-status-timeout` from custom manifests before upgrading.
+The plugin rejects this flag at startup. The corresponding
+`PREPARE_STATUS_TIMEOUT` environment variable no longer has any effect.
+There is no replacement flag. The driver now queues ResourceClaim status
+updates in the prepared-claim store and publishes them asynchronously.
+
+Review the [prepared-claim upgrade guide](deployments/helm/dra-driver-sriov/README.md#upgrading-the-prepared-claim-store)
+before rolling out the new image.
+
+### Installation
+
 Deploy the DRA driver using Helm:
 
 ```bash
@@ -195,14 +208,12 @@ The driver writes one entry per allocated VF to the claim's `status.devices`:
 kubectl get resourceclaim <name> -o jsonpath='{.status.devices}'
 ```
 
-The `STANDALONE` part is written after the sandbox has started, off the NRI
-hook, so CNI ADD does not wait on the API server. A write that fails on
-conflicts or transient errors goes back to the end of the queue, up to three
-times; after that the driver logs `Giving up on claim network data update`.
-If the API server is down long enough for the queue itself to fill up, the
-update for a new pod is dropped and the driver logs
-`Dropping claim status and checkpoint update`. The pod starts with its
-networks attached either way. Entries of other DRA drivers on the same claim
+The driver saves pending status updates in the node's prepared-state store.
+A background publisher retries transient failures and resumes pending work
+after a restart. CNI ADD can finish without waiting for the API server.
+When unprepare begins, the driver discards queued updates for that preparation
+and makes a best-effort attempt to remove its device status during cleanup.
+Entries of other DRA drivers on the same claim
 are left alone, and the API server removes this driver's entries when the
 claim is deallocated.
 
@@ -211,7 +222,7 @@ claim is deallocated.
 If preparation reports that a VF is still held, use the claim UID and Pod UID
 in the error to check whether the Pod is still using the VF and whether kubelet
 unprepare is failing. Unprepare restores the VF's driver as needed, removes
-the device artifacts, and releases the checkpoint record.
+the device artifacts, and releases the reservation.
 
 If kubelet lost its `dra_manager_state` checkpoint, cordon and drain the node
 and verify the owning workload has stopped. With kubelet stopped, restore a
@@ -501,7 +512,7 @@ Demonstrates independent claims mapped to different Multus networks:
 │   ├── cdi/                       # CDI integration
 │   ├── cni/                       # CNI plugin integration
 │   ├── nri/                       # NRI (Node Resource Interface) integration
-│   ├── podmanager/                # Pod lifecycle management
+│   ├── preparedstate/             # Durable claim reservations and status updates
 │   ├── host/                      # Host system interaction
 │   ├── types/                     # Type definitions and configuration
 │   ├── consts/                    # Constants and driver configuration

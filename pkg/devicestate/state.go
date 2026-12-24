@@ -5,13 +5,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
+	"time"
 
 	resourceapi "k8s.io/api/resource/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	k8stypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/dynamic-resource-allocation/kubeletplugin"
@@ -28,13 +29,14 @@ import (
 	"github.com/k8snetworkplumbingwg/dra-driver-sriov/pkg/consts"
 	"github.com/k8snetworkplumbingwg/dra-driver-sriov/pkg/flags"
 	"github.com/k8snetworkplumbingwg/dra-driver-sriov/pkg/host"
+	"github.com/k8snetworkplumbingwg/dra-driver-sriov/pkg/preparedstate"
 	drasriovtypes "github.com/k8snetworkplumbingwg/dra-driver-sriov/pkg/types"
 )
 
 // Manager tracks discovered SR-IOV devices and manages claim prepare/unprepare lifecycle.
 type Manager struct {
-	// devicesMu protects allocatable, policyAttrKeys, and republishCallback.
-	devicesMu              sync.RWMutex
+	nodeName               string
+	inventoryMu            sync.RWMutex
 	k8sClient              flags.ClientSets
 	cdi                    *cdi.Handler
 	deviceInfoStore        DeviceInfoStore
@@ -76,6 +78,7 @@ func NewManager(config *drasriovtypes.Config, cdi *cdi.Handler, deviceInfoStore 
 	}
 
 	state := &Manager{
+		nodeName:               config.Flags.NodeName,
 		k8sClient:              config.K8sClient,
 		defaultInterfacePrefix: config.Flags.DefaultInterfacePrefix,
 		cdi:                    cdi,
@@ -90,9 +93,13 @@ func NewManager(config *drasriovtypes.Config, cdi *cdi.Handler, deviceInfoStore 
 
 // GetAllocatableDevices returns the allocatable devices
 func (s *Manager) GetAllocatableDevices() drasriovtypes.AllocatableDevices {
-	s.devicesMu.RLock()
-	defer s.devicesMu.RUnlock()
-	return maps.Clone(s.allocatable)
+	s.inventoryMu.RLock()
+	defer s.inventoryMu.RUnlock()
+	devices := make(drasriovtypes.AllocatableDevices, len(s.allocatable))
+	for name, device := range s.allocatable {
+		devices[name] = *device.DeepCopy()
+	}
+	return devices
 }
 
 // normalizeConfigurationMode validates the configured mode and applies defaulting.
@@ -109,181 +116,430 @@ func normalizeConfigurationMode(mode string) (string, error) {
 
 // GetAllocatableDeviceByName returns a discovered allocatable device and whether it exists.
 func (s *Manager) GetAllocatableDeviceByName(deviceName string) (resourceapi.Device, bool) {
-	s.devicesMu.RLock()
-	defer s.devicesMu.RUnlock()
+	s.inventoryMu.RLock()
+	defer s.inventoryMu.RUnlock()
 	device, exists := s.allocatable[deviceName]
-	return device, exists
+	return *device.DeepCopy(), exists
 }
 
-// PrepareDevicesForClaim prepares the devices for a given claim
-// It will return the prepared devices for the claim
-func (s *Manager) PrepareDevicesForClaim(ctx context.Context, ifNameIndex *int, claim *resourceapi.ResourceClaim) (drasriovtypes.PreparedDevices, error) {
-	return s.PrepareDevicesForClaimWithCheckpoint(ctx, ifNameIndex, claim, nil)
-}
-
-// PrepareDevicesForClaimWithCheckpoint prepares the devices and their artifacts for a claim.
-// If supplied, checkpointFunc must persist the devices it receives as pending cleanup.
-// It receives the original driver records before each bind and the full prepared devices
-// before artifacts are written. After the first successful checkpoint, the caller owns rollback.
-func (s *Manager) PrepareDevicesForClaimWithCheckpoint(ctx context.Context, ifNameIndex *int, claim *resourceapi.ResourceClaim, checkpointFunc func(drasriovtypes.PreparedDevices) error) (drasriovtypes.PreparedDevices, error) {
-	logger := klog.FromContext(ctx).WithName("PrepareDevicesForClaim")
-
-	allocation := claim.Status.Allocation.Devices
-	// Resolve eligibility and prepare from the same snapshot of the allocated VFs.
-	claimDevices := make(drasriovtypes.AllocatableDevices, len(allocation.Results))
-	s.devicesMu.RLock()
-	for _, result := range allocation.Results {
-		if device, ok := s.allocatable[result.Device]; ok && result.Driver == consts.DriverName {
-			claimDevices[result.Device] = device
-		}
-	}
-	s.devicesMu.RUnlock()
-
-	eligibleRequests := sets.New[string]()
-	if consts.IsMultusMode(s.configurationMode) {
-		for _, result := range allocation.Results {
-			if result.Driver != consts.DriverName {
-				continue
-			}
-			if _, _, eligible := extractMultusDeviceInfoAttrs(logger, claimDevices[result.Device].Attributes); eligible {
-				eligibleRequests.Insert(result.Request)
-			}
-		}
-	}
-
-	resultsConfig, err := getMapOfOpaqueDeviceConfigForDevice(ctx, configapi.Decoder, allocation.Config, eligibleRequests, allocation.Results, claim.Namespace)
+// InspectAndReserveClaim records each VF's original binding and requested
+// configuration before any host changes. In standalone mode it also saves
+// the CNI configuration resolved for that VF. The caller must hold the pod
+// operation lock through interface name selection and reservation.
+func (s *Manager) InspectAndReserveClaim(ctx context.Context, store *preparedstate.Store, claim *resourceapi.ResourceClaim) error {
+	devices, err := s.resolveReservation(ctx, claim)
 	if err != nil {
-		logger.Error(err, "failed to create map of opaque device config for device", "claim", *claim)
-		return nil, fmt.Errorf("error creating map of opaque device config for device: %v", err)
+		return err
 	}
-
-	preparedDevices, err := s.prepareDevices(ctx, ifNameIndex, claim, resultsConfig, claimDevices, checkpointFunc)
+	identity, err := s.reservationIdentity(claim, devices)
 	if err != nil {
-		logger.Error(err, "Prepare failed", "claim", *claim)
-		return nil, fmt.Errorf("prepare failed: %v", err)
+		return err
 	}
-	if len(preparedDevices) == 0 {
-		logger.Error(fmt.Errorf("no prepared devices found for claim"), "Prepare failed", "claim", *claim)
-		return nil, fmt.Errorf("no prepared devices found for claim")
+	podUID := claim.Status.ReservedFor[0].UID
+	owner := kubeletplugin.NamespacedObject{NamespacedName: client.ObjectKeyFromObject(claim), UID: claim.UID}
+	if !consts.IsStandaloneMode(s.configurationMode) {
+		return store.Reserve(identity, owner, podUID, devices)
 	}
-
-	checkpointed := false
-	if checkpointFunc != nil {
-		for _, device := range preparedDevices {
-			if device.Config.Driver != "" {
-				if err := checkpointFunc(preparedDevices); err != nil {
-					return nil, fmt.Errorf("checkpoint prepared devices before creating artifacts: %w", err)
-				}
-				checkpointed = true
-				break
-			}
-		}
-	}
-
-	if err = s.syncDeviceInfoFilesForPreparedDevicesIfNeeded(ctx, preparedDevices); err != nil {
-		if checkpointed {
-			return nil, fmt.Errorf("unable to create device-info files for claim: %w", err)
-		}
-
-		rollbackErrs := []error{fmt.Errorf("unable to create device-info files for claim: %v", err)}
-		if cleanupErr := s.cleanDeviceInfoFilesForPreparedDevicesIfNeeded(ctx, preparedDevices); cleanupErr != nil {
-			rollbackErrs = append(rollbackErrs, fmt.Errorf("cleanup after device-info sync failure failed: %w", cleanupErr))
-		}
-		if rollbackErr := s.unprepareDevices(preparedDevices); rollbackErr != nil {
-			rollbackErrs = append(rollbackErrs, fmt.Errorf("rollback failed: %w", rollbackErr))
-		}
-		return nil, errors.Join(rollbackErrs...)
-	}
-
-	if err = s.cdi.CreateClaimSpecFile(preparedDevices); err != nil {
-		if checkpointed {
-			return nil, fmt.Errorf("unable to create CDI spec file for claim: %w", err)
-		}
-
-		rollbackErrs := []error{fmt.Errorf("unable to create CDI spec file for claim: %v", err)}
-		if cleanupErr := s.cleanDeviceInfoFilesForPreparedDevicesIfNeeded(ctx, preparedDevices); cleanupErr != nil {
-			rollbackErrs = append(rollbackErrs, fmt.Errorf("cleanup after CDI spec failure failed: %w", cleanupErr))
-		}
-		if rollbackErr := s.unprepareDevices(preparedDevices); rollbackErr != nil {
-			rollbackErrs = append(rollbackErrs, fmt.Errorf("rollback failed: %w", rollbackErr))
-		}
-		return nil, errors.Join(rollbackErrs...)
-	}
-
-	return preparedDevices, nil
+	return s.reserveStandaloneDevices(store, identity, owner, podUID, devices)
 }
 
-func (s *Manager) prepareDevices(ctx context.Context, ifNameIndex *int,
-	claim *resourceapi.ResourceClaim,
-	resultsConfig map[string]*configapi.VfConfig, claimDevices drasriovtypes.AllocatableDevices,
-	checkpointFunc func(drasriovtypes.PreparedDevices) error) (drasriovtypes.PreparedDevices, error) {
-	logger := klog.FromContext(ctx).WithName("prepareDevices")
-	// Resolve all network inputs before touching hardware, so an invalid NAD
-	// cannot require rolling back a VF already bound for this claim.
-	var plans []drasriovtypes.DevicePreparation
+// resolveReservation observes the allocation, effective configuration, PCI identity
+// and current binding without changing the host. Replay uses the same resolver.
+func (s *Manager) resolveReservation(ctx context.Context, claim *resourceapi.ResourceClaim) (drasriovtypes.PreparedDevices, error) {
+	if claim == nil || claim.Status.Allocation == nil {
+		return nil, errors.New("binding inspection requires an allocated claim")
+	}
+	if len(claim.Status.ReservedFor) != 1 {
+		return nil, fmt.Errorf("binding inspection requires one pod for claim %q", claim.UID)
+	}
+	podUID := claim.Status.ReservedFor[0].UID
+	owner := kubeletplugin.NamespacedObject{NamespacedName: client.ObjectKeyFromObject(claim), UID: claim.UID}
+	claimDevices, configs, err := s.claimInputs(ctx, claim)
+	if err != nil {
+		return nil, fmt.Errorf("read configuration for claim %q: %w", claim.UID, err)
+	}
+
+	var devices drasriovtypes.PreparedDevices
 	for _, result := range claim.Status.Allocation.Devices.Results {
 		if result.Driver != consts.DriverName {
 			continue
 		}
-
-		config, ok := resultsConfig[result.Request]
-		if !ok {
-			config, ok = resultsConfig[""]
+		device := claimDevices[result.Device]
+		address := device.Attributes[consts.AttributePciAddress].StringValue
+		if address == nil || *address == "" {
+			return nil, fmt.Errorf("no PCI address for allocated device %q", result.Device)
 		}
-		if !ok {
-			config = configapi.DefaultVfConfig()
+		driver, err := host.GetHelpers().GetDriverByBusAndDevice(*address)
+		if err != nil {
+			return nil, fmt.Errorf("inspect original driver for VF %s: %w", *address, err)
 		}
-
-		// make changes if needed
-		config.Normalize()
-
+		config := configForRequest(configs, result.Request)
 		plan, err := s.planDevicePreparation(ctx, claim.Namespace, config, result, claimDevices)
 		if err != nil {
-			return nil, fmt.Errorf("error applying config on device: %w", err)
+			return nil, fmt.Errorf("inspect network configuration for VF %s: %w", *address, err)
 		}
-		plans = append(plans, plan)
-	}
 
-	preparedDevices := make(drasriovtypes.PreparedDevices, 0, len(plans))
-	var driverChanges drasriovtypes.PreparedDevices
-	for _, plan := range plans {
-		var saved *drasriovtypes.PreparedDevice
-		if checkpointFunc != nil && plan.Config.Driver != "" {
-			originalDriver, err := host.GetHelpers().GetDriverByBusAndDevice(plan.PCIAddress)
+		devices = append(devices, &drasriovtypes.PreparedDevice{
+			Device:                  s.kubeletDevice(result, claim.UID, podUID),
+			DeviceAttributes:        buildMetadataAttributes(device.Attributes, config.IfName),
+			IfName:                  config.IfName,
+			ClaimNamespacedName:     owner,
+			PodUID:                  string(podUID),
+			PciAddress:              *address,
+			Config:                  config,
+			NetAttachDefConfig:      plan.NetAttachDefRawConfig,
+			MultusNetwork:           plan.MultusNetwork,
+			ShareID:                 (*string)(result.ShareID),
+			OriginalDriver:          driver,
+			OriginalDriverInspected: true,
+			MultusResourceName:      plan.MultusResourceName,
+			MultusDeviceID:          plan.MultusDeviceID,
+		})
+	}
+	return devices, nil
+}
+
+// reserveStandaloneDevices keeps explicit names and assigns the first unused
+// prefix/index pairs. Claims in teardown hold their names until removal.
+func (s *Manager) reserveStandaloneDevices(store *preparedstate.Store, identity preparedstate.ReservationIdentity, owner kubeletplugin.NamespacedObject, podUID k8stypes.UID, devices drasriovtypes.PreparedDevices) error {
+	claims, err := store.ClaimsForPod(podUID)
+	if err != nil {
+		return err
+	}
+	used := make(map[string]bool)
+	for _, claim := range claims {
+		if claim.ClaimUID == owner.UID {
+			return fmt.Errorf("%w: %s", preparedstate.ErrClaimExists, owner.UID)
+		}
+		for _, device := range claim.Devices {
+			if device == nil {
+				return fmt.Errorf("claim %q contains a missing VF", claim.ClaimUID)
+			}
+			used[device.IfName] = true
+		}
+	}
+	// Reserve explicit names first so an earlier unnamed VF cannot take one.
+	for _, device := range devices {
+		if name := device.IfName; name != "" {
+			if used[name] {
+				return fmt.Errorf("interface name %q is already reserved in pod %q", name, podUID)
+			}
+			used[name] = true
+		}
+	}
+	index := 0
+	for _, device := range devices {
+		if device.IfName != "" {
+			continue
+		}
+		for {
+			name := fmt.Sprintf("%s%d", s.defaultInterfacePrefix, index)
+			index++
+			if !used[name] {
+				device.IfName = name
+				device.DeviceAttributes[consts.AttributeInterfaceName] = resourceapi.DeviceAttribute{StringValue: &name}
+				break
+			}
+		}
+	}
+	return store.Reserve(identity, owner, podUID, devices)
+}
+
+// kubeletDevice identifies the allocated VF and the two CDI entries kubelet
+// passes to the runtime. One entry is for this VF and one is shared by the pod.
+func (s *Manager) kubeletDevice(result resourceapi.DeviceRequestAllocationResult, claimUID, podUID k8stypes.UID) drapbv1.Device {
+	return drapbv1.Device{
+		RequestNames: []string{result.Request},
+		PoolName:     result.Pool,
+		DeviceName:   result.Device,
+		CdiDeviceIds: []string{s.cdi.GetClaimDevices(string(claimUID), result.Device), s.cdi.GetPodSpecName(string(podUID))},
+	}
+}
+
+// PrepareReservedClaim applies the reserved VF bindings, writes the required
+// files, and commits Prepared. The caller serializes this work with teardown.
+// If a bind fails, the claim keeps its reservation and preparation can be retried.
+func (s *Manager) PrepareReservedClaim(ctx context.Context, store *preparedstate.Store, snapshot preparedstate.ClaimSnapshot) error {
+	if err := s.ApplyReservedBindings(store, snapshot); err != nil {
+		return err
+	}
+	return s.FinishReservedPrepare(ctx, store, snapshot)
+}
+
+// ApplyReservedBindings applies the driver requests from a committed reservation.
+// The caller serializes prepare and teardown for this claim across the read
+// and the host operations. No bbolt transaction spans a driver change.
+// The record stays Preparing until the remaining artifacts have been created.
+func (s *Manager) ApplyReservedBindings(store *preparedstate.Store, snapshot preparedstate.ClaimSnapshot) error {
+	record, err := reservationForPhase(store, snapshot, preparedstate.Preparing)
+	if err != nil {
+		return fmt.Errorf("apply VF bindings: %w", err)
+	}
+	devices, err := reservedBindingChanges(record)
+	if err != nil {
+		return fmt.Errorf("apply VF bindings: %w", err)
+	}
+	for _, device := range devices {
+		// BindDeviceDriver also returns the binding observed on this attempt.
+		// On a retry it may already be the requested driver. Keep the original
+		// binding from the reservation for eventual cleanup.
+		if _, err := host.GetHelpers().BindDeviceDriver(device.PciAddress, device.Config); err != nil {
+			return fmt.Errorf("apply driver %q to VF %s: %w", device.Config.Driver, device.PciAddress, err)
+		}
+	}
+	return nil
+}
+
+// FinishReservedPrepare writes the artifacts for an already-bound claim and
+// commits Prepared only after every write succeeds. The caller serializes this
+// operation with teardown. A failed write can be retried with the same snapshot.
+func (s *Manager) FinishReservedPrepare(ctx context.Context, store *preparedstate.Store, snapshot preparedstate.ClaimSnapshot) error {
+	record, err := reservationForPhase(store, snapshot, preparedstate.Preparing)
+	if err != nil {
+		return fmt.Errorf("finish prepare for claim %q: %w", snapshot.UID(), err)
+	}
+	if err := s.buildReservedArtifacts(ctx, store, record); err != nil {
+		return err
+	}
+	return store.MarkPrepared(snapshot, record.Devices)
+}
+
+// buildReservedArtifacts resolves device nodes and RDMA names for this boot.
+func (s *Manager) buildReservedArtifacts(ctx context.Context, store *preparedstate.Store, record *preparedstate.ClaimRecord) error {
+	for _, vf := range record.Devices {
+		if vf == nil {
+			return fmt.Errorf("missing VF in claim %q", record.ClaimUID)
+		}
+		if vf.Config != nil && vf.Config.Driver == defaultVFDriver {
+			driver, err := host.GetHelpers().GetDriverByBusAndDevice(vf.PciAddress)
 			if err != nil {
-				return nil, fmt.Errorf("read original driver for device %s: %w", plan.PCIAddress, err)
+				return err
 			}
-
-			saved = &drasriovtypes.PreparedDevice{
-				PciAddress:     plan.PCIAddress,
-				Config:         plan.Config,
-				OriginalDriver: originalDriver,
+			if !bindingMatches(vf, driver, false) {
+				return fmt.Errorf("default driver did not bind VF %s", vf.PciAddress)
 			}
-			driverChanges = append(driverChanges, saved)
-			if err := checkpointFunc(driverChanges); err != nil {
-				return nil, fmt.Errorf("checkpoint original driver for device %s: %w", plan.PCIAddress, err)
-			}
+			vf.PreparedDefaultDriver = driver
 		}
-
-		preparedDevice, err := s.applyConfigOnDevice(ctx, ifNameIndex, claim, plan, saved == nil)
-		if err != nil {
-			logger.Error(err, "error applying config on device", "config", plan.Config, "result", plan.Result)
-			if checkpointFunc == nil {
-				if rollbackErr := s.unprepareDevices(preparedDevices); rollbackErr != nil {
-					return nil, fmt.Errorf("error applying config on device: %v; rollback failed: %v", err, rollbackErr)
-				}
-			}
-			return nil, fmt.Errorf("error applying config on device: %v", err)
+		if vf.MultusResourceName != "" && vf.MultusDeviceID != "" {
+			rdma := strings.Join(host.GetHelpers().GetRDMADevicesForPCI(vf.PciAddress), ",")
+			vf.ReservedRDMADevice = &rdma
 		}
-		if saved != nil {
-			preparedDevice.OriginalDriver = saved.OriginalDriver
-		}
-
-		preparedDevices = append(preparedDevices, preparedDevice)
 	}
+	return s.refreshReservedArtifacts(ctx, store, record, false)
+}
 
-	logger.V(3).Info("Prepared devices", "preparedDevices", preparedDevices)
-	return preparedDevices, nil
+func (s *Manager) refreshReservedArtifacts(ctx context.Context, store *preparedstate.Store, record *preparedstate.ClaimRecord, reuse bool) error {
+	if err := s.syncDeviceInfoFilesForPreparedDevices(ctx, record.Devices); err != nil {
+		return fmt.Errorf("write device-info for claim %q: %w", record.ClaimUID, err)
+	}
+	if reuse {
+		for _, vf := range record.Devices {
+			if vf.ContainerEdits == nil || vf.ContainerEdits.ContainerEdits == nil {
+				return fmt.Errorf("claim %q lacks saved CDI edits for VF %s", record.ClaimUID, vf.PciAddress)
+			}
+		}
+		if err := s.cdi.EnsureClaimSpecFile(record.ClaimUID, record.Devices); err != nil {
+			return err
+		}
+	} else if err := s.writeClaimSpec(ctx, record); err != nil {
+		return err
+	}
+	return s.RebuildReservedPodSpec(store, record.PodUID)
+}
+
+func restoreBindings(record *preparedstate.ClaimRecord, removed sets.Set[string]) error {
+	devices, err := reservedBindingChanges(record)
+	if err != nil {
+		return fmt.Errorf("restore VF bindings: %w", err)
+	}
+	helpers := host.GetHelpers()
+	for _, device := range devices {
+		// A VF recreated at a skipped address has not passed the binding checks.
+		if removed.Has(device.PciAddress) {
+			continue
+		}
+		// reservedBindingChanges verified every binding is known, so an empty
+		// driver here means the VF was originally unbound.
+		originalDriver, _ := device.OriginalBinding()
+		if err := helpers.RestoreDeviceDriver(device.PciAddress, originalDriver); err != nil {
+			// Nothing can be restored on a VF that has left the host.
+			if vfRemoved(device.PciAddress) {
+				continue
+			}
+			return fmt.Errorf("restore original binding for VF %s: %w", device.PciAddress, err)
+		}
+	}
+	return nil
+}
+
+// FinishReservedUnprepare restores the detached VFs, removes the claim's files,
+// and updates the shared pod spec before releasing the reservation. The caller
+// serializes teardown for this claim. A failed step leaves its record for retry.
+func (s *Manager) FinishReservedUnprepare(ctx context.Context, store *preparedstate.Store, snapshot preparedstate.ClaimSnapshot) error {
+	return s.finishReservedUnprepare(ctx, store, snapshot, nil)
+}
+
+func (s *Manager) finishReservedUnprepare(ctx context.Context, store *preparedstate.Store, snapshot preparedstate.ClaimSnapshot, removed sets.Set[string]) error {
+	uid := snapshot.UID()
+	record, err := detachedReservation(store, snapshot)
+	if err != nil {
+		return fmt.Errorf("finish teardown for claim %q: %w", uid, err)
+	}
+	if err := restoreBindings(record, removed); err != nil {
+		return err
+	}
+	if err := s.cleanDeviceInfoFilesForPreparedDevices(ctx, record.Devices); err != nil {
+		return fmt.Errorf("clean device-info for claim %q: %w", uid, err)
+	}
+	if err := s.cdi.DeleteSpecFile(string(uid)); err != nil {
+		return fmt.Errorf("remove CDI spec for claim %q: %w", uid, err)
+	}
+	if err := s.RebuildReservedPodSpec(store, record.PodUID); err != nil {
+		return err
+	}
+	// Keep the reservation until cleanup finishes so a new preparation cannot
+	// publish matching device keys while we remove the old status. Once host
+	// cleanup succeeds, an unavailable API server must not hold the VFs.
+	if len(record.Devices) > 0 && s.k8sClient.Interface != nil {
+		statusCtx, cancel := context.WithTimeout(ctx, time.Second)
+		defer cancel()
+		err := drasriovtypes.UpdateClaimStatusWithRetry(statusCtx, s.k8sClient.ResourceV1().ResourceClaims(record.ClaimNamespace),
+			record.ClaimName, uid, consts.Backoff, drasriovtypes.RemovePreparedDeviceStatuses(record.Devices))
+		if err != nil && !apierrors.IsNotFound(err) {
+			klog.FromContext(ctx).Error(err, "Failed to remove released device status", "claim", uid)
+		}
+	}
+	return store.FinishUnprepare(snapshot)
+}
+
+// writeClaimSpec builds all device entries from a private snapshot before writing the file.
+func (s *Manager) writeClaimSpec(ctx context.Context, record *preparedstate.ClaimRecord) error {
+	if len(record.Devices) == 0 {
+		return fmt.Errorf("claim %q has no reserved VFs", record.ClaimUID)
+	}
+	for _, device := range record.Devices {
+		if device == nil || device.Config == nil || device.Device.DeviceName == "" || device.PciAddress == "" || device.DeviceAttributes == nil {
+			return fmt.Errorf("claim %q has incomplete CDI device information", record.ClaimUID)
+		}
+		rdmaCapable := device.DeviceAttributes[consts.AttributeRDMACapable].BoolValue
+		config := *device.Config
+		if device.MultusNetwork != nil {
+			config.NetAttachDefName = device.MultusNetwork.Name
+		} else if consts.IsStandaloneMode(s.configurationMode) && config.NetAttachDefName == "" {
+			if name := device.DeviceAttributes[consts.AttributeNetAttachDefName].StringValue; name != nil {
+				config.NetAttachDefName = *name
+			}
+		}
+		edits, err := s.claimContainerEdits(ctx, device.Device.DeviceName, device.PciAddress, &config, rdmaCapable)
+		if err != nil {
+			return fmt.Errorf("build CDI edits for VF %s: %w", device.PciAddress, err)
+		}
+		device.ContainerEdits = &cdiapi.ContainerEdits{ContainerEdits: edits}
+	}
+	if err := s.cdi.CreateClaimSpecFile(record.ClaimUID, record.Devices); err != nil {
+		return fmt.Errorf("write CDI spec for claim %q: %w", record.ClaimUID, err)
+	}
+	return nil
+}
+
+// RebuildReservedPodSpec publishes the PCI addresses of preparing and prepared
+// claims. Preparing claims need the shared spec before they can become prepared.
+// When all claims are tearing down or gone, retries remove the pod spec.
+// The caller must hold the pod operation lock from lookup through file update.
+func (s *Manager) RebuildReservedPodSpec(store *preparedstate.Store, podUID k8stypes.UID) error {
+	claims, err := store.ClaimsForPod(podUID)
+	if err != nil {
+		return err
+	}
+	var addresses []string
+	for _, claim := range claims {
+		switch claim.Phase {
+		case preparedstate.Unpreparing:
+			continue
+		case preparedstate.Preparing, preparedstate.Prepared:
+			if len(claim.Devices) == 0 {
+				return fmt.Errorf("claim %q has no reserved VFs", claim.ClaimUID)
+			}
+		default:
+			return fmt.Errorf("claim %q has unknown phase %q", claim.ClaimUID, claim.Phase)
+		}
+		for _, device := range claim.Devices {
+			if device == nil || device.PciAddress == "" {
+				return fmt.Errorf("claim %q is missing a VF PCI address", claim.ClaimUID)
+			}
+			addresses = append(addresses, device.PciAddress)
+		}
+	}
+	if len(addresses) == 0 {
+		err = s.cdi.DeleteSpecFile(string(podUID))
+	} else {
+		err = s.cdi.CreateGlobalPodSpecFile(string(podUID), addresses)
+	}
+	if err != nil {
+		return fmt.Errorf("rebuild CDI spec for pod %q: %w", podUID, err)
+	}
+	return nil
+}
+
+// reservedBindingChanges validates the saved intent before any host operation
+// and selects the VFs for which this claim requested a driver change.
+func reservedBindingChanges(record *preparedstate.ClaimRecord) (drasriovtypes.PreparedDevices, error) {
+	var devices drasriovtypes.PreparedDevices
+	for _, device := range record.Devices {
+		if device == nil || device.Config == nil || device.PciAddress == "" {
+			return nil, fmt.Errorf("claim %q has incomplete VF binding intent", record.ClaimUID)
+		}
+		if device.Config.Driver == "" {
+			continue
+		}
+		if _, known := device.OriginalBinding(); !known {
+			return nil, fmt.Errorf("original driver binding is unknown for VF %s", device.PciAddress)
+		}
+		devices = append(devices, device)
+	}
+	return devices, nil
+}
+
+// reservationForPhase loads the claim and verifies the caller's snapshot before
+// a host operation. The caller serializes operations for the claim through completion.
+func reservationForPhase(store *preparedstate.Store, snapshot preparedstate.ClaimSnapshot, phase preparedstate.Phase) (*preparedstate.ClaimRecord, error) {
+	record, err := store.Get(snapshot.UID())
+	if err != nil {
+		return nil, err
+	}
+	if err := record.CheckSnapshot(snapshot); err != nil {
+		return nil, err
+	}
+	if err := record.RequirePhase(phase); err != nil {
+		return nil, err
+	}
+	return record, nil
+}
+
+// detachedReservation requires teardown to have started and all attachments to
+// have been removed before restoring drivers or cleaning up device files.
+func detachedReservation(store *preparedstate.Store, snapshot preparedstate.ClaimSnapshot) (*preparedstate.ClaimRecord, error) {
+	record, err := reservationForPhase(store, snapshot, preparedstate.Unpreparing)
+	if err != nil {
+		return nil, err
+	}
+	if err := record.RequireNoAttachments(); err != nil {
+		return nil, err
+	}
+	return record, nil
+}
+
+// configForRequest resolves the request's effective configuration for inspection and apply.
+func configForRequest(configs map[string]*configapi.VfConfig, request string) *configapi.VfConfig {
+	config := configs[request]
+	if config == nil {
+		config = configs[""]
+	}
+	if config == nil {
+		config = configapi.DefaultVfConfig()
+	}
+	config.Normalize()
+	return config
 }
 
 // planDevicePreparation resolves a VF's network inputs without changing its host state.
@@ -293,18 +549,7 @@ func (s *Manager) planDevicePreparation(ctx context.Context, namespace string, c
 	if !exist {
 		return drasriovtypes.DevicePreparation{}, fmt.Errorf("device %s not found in allocatable devices", result.Device)
 	}
-	// if in multus mode, we try to get the multus resource name and device ID from the device attributes
-	var multusResourceName string
-	var multusDeviceID string
-	if consts.IsMultusMode(s.configurationMode) {
-		var hasMultusDeviceInfo bool
-		multusResourceName, multusDeviceID, hasMultusDeviceInfo = extractMultusDeviceInfoAttrs(logger, device.Attributes)
-		if !hasMultusDeviceInfo {
-			logger.V(2).Info("Required Multus device-info attributes are missing or invalid for this allocation; device-info file generation will be skipped for this device",
-				"deviceName", result.Device)
-		}
-	}
-
+	multusResourceName, multusDeviceID := s.deviceInfoIdentity(logger, device.Attributes)
 	network, err := s.resolveMultusNetwork(ctx, namespace, device, config, multusResourceName, multusDeviceID)
 	if err != nil {
 		return drasriovtypes.DevicePreparation{}, fmt.Errorf("resolve network for %s: %w", result.Device, err)
@@ -347,11 +592,6 @@ func (s *Manager) planDevicePreparation(ctx context.Context, namespace string, c
 	}
 
 	return drasriovtypes.DevicePreparation{
-		Result:                result,
-		Device:                device,
-		Config:                config,
-		PCIAddress:            pciAddress,
-		NetAttachDefName:      netAttachDefName,
 		NetAttachDefRawConfig: netAttachDefRawConfig,
 		MultusNetwork:         network,
 		MultusResourceName:    multusResourceName,
@@ -359,46 +599,31 @@ func (s *Manager) planDevicePreparation(ctx context.Context, namespace string, c
 	}, nil
 }
 
-func (s *Manager) applyConfigOnDevice(ctx context.Context, ifNameIndex *int, claim *resourceapi.ResourceClaim, plan drasriovtypes.DevicePreparation, restoreOnError bool) (*drasriovtypes.PreparedDevice, error) {
-	logger := klog.FromContext(ctx).WithName("applyConfigOnDevice")
-	logger.V(3).Info("Applying config on device", "config", plan.Config, "result", plan.Result)
-
-	// Bind device to driver if specified in config
-	originalDriver, err := host.GetHelpers().BindDeviceDriver(plan.PCIAddress, plan.Config)
-	if err != nil {
-		return nil, fmt.Errorf("error binding device %s to driver: %w", plan.PCIAddress, err)
-	}
-	restoreDriverOnError := func(cause error) error {
-		if !restoreOnError || plan.Config.Driver == "" {
-			return cause
-		}
-		if restoreErr := host.GetHelpers().RestoreDeviceDriver(plan.PCIAddress, originalDriver); restoreErr != nil {
-			return fmt.Errorf("%w; additionally failed to restore original driver for device %s: %v", cause, plan.PCIAddress, restoreErr)
-		}
-		return cause
-	}
-
-	// Ensure that the kernel module are loaded if the user request vhost mounts
-	if plan.Config.AddVhostMount {
+// claimContainerEdits resolves a VF's environment and device nodes after binding,
+// when the host exposes the VFIO or RDMA devices available to the container.
+func (s *Manager) claimContainerEdits(ctx context.Context, deviceName, pciAddress string, config *configapi.VfConfig, rdmaCapable *bool) (*cdispec.ContainerEdits, error) {
+	logger := klog.FromContext(ctx)
+	// Load the modules that provide the requested vhost device nodes.
+	if config.AddVhostMount {
 		if err := host.GetHelpers().EnsureVhostModulesLoaded(); err != nil {
-			return nil, restoreDriverOnError(fmt.Errorf("failed to ensure vhost modules are loaded: %w", err))
+			return nil, fmt.Errorf("failed to ensure vhost modules are loaded: %w", err)
 		}
 	}
 
 	// create environment variables
 	envs := []string{
-		fmt.Sprintf("SRIOVNETWORK_VF_DEVICE_%s=%s", strings.ReplaceAll(plan.Result.Device, "-", "_"), plan.PCIAddress),
-		fmt.Sprintf("SRIOVNETWORK_NET_ATTACH_DEF_NAME=%s", plan.NetAttachDefName),
+		fmt.Sprintf("SRIOVNETWORK_VF_DEVICE_%s=%s", strings.ReplaceAll(deviceName, "-", "_"), pciAddress),
+		fmt.Sprintf("SRIOVNETWORK_NET_ATTACH_DEF_NAME=%s", config.NetAttachDefName),
 	}
 
 	// Prepare device nodes slice for potential VFIO devices
 	var deviceNodes []*cdispec.DeviceNode
 
 	// If device is bound to vfio-pci, add VFIO device nodes
-	if plan.Config.Driver == "vfio-pci" {
-		devFileHost, devFileContainer, err := host.GetHelpers().GetVFIODeviceFile(plan.PCIAddress)
+	if config.Driver == "vfio-pci" {
+		devFileHost, devFileContainer, err := host.GetHelpers().GetVFIODeviceFile(pciAddress)
 		if err != nil {
-			return nil, restoreDriverOnError(fmt.Errorf("error getting VFIO device file for device %s: %w", plan.PCIAddress, err))
+			return nil, fmt.Errorf("error getting VFIO device file for device %s: %w", pciAddress, err)
 		}
 
 		// Add VFIO device node
@@ -422,9 +647,9 @@ func (s *Manager) applyConfigOnDevice(ctx context.Context, ifNameIndex *int, cla
 		// startup (its value only changes on host reboot, not per allocation).
 		var cdevPath string
 		if s.iommuAvailable {
-			cdevPath, err = host.GetHelpers().GetVFIOCdevPath(plan.PCIAddress)
+			cdevPath, err = host.GetHelpers().GetVFIOCdevPath(pciAddress)
 			if err != nil {
-				return nil, restoreDriverOnError(fmt.Errorf("error getting VFIO cdev for device %s: %w", plan.PCIAddress, err))
+				return nil, fmt.Errorf("error getting VFIO cdev for device %s: %w", pciAddress, err)
 			}
 			if cdevPath != "" {
 				deviceNodes = append(deviceNodes, &cdispec.DeviceNode{
@@ -441,14 +666,14 @@ func (s *Manager) applyConfigOnDevice(ctx context.Context, ifNameIndex *int, cla
 			})
 		}
 
-		envs = append(envs, fmt.Sprintf("SRIOVNETWORK_%s_VFIO_DEVICE=%s", strings.ReplaceAll(plan.Result.Device, "-", "_"), devFileContainer))
-		logger.V(2).Info("Added VFIO device nodes for device", "device", plan.PCIAddress,
+		envs = append(envs, fmt.Sprintf("SRIOVNETWORK_%s_VFIO_DEVICE=%s", strings.ReplaceAll(deviceName, "-", "_"), devFileContainer))
+		logger.V(2).Info("Added VFIO device nodes for device", "device", pciAddress,
 			"hostPath", devFileHost, "containerPath", devFileContainer,
 			"cdevPath", cdevPath, "iommuAvailable", s.iommuAvailable)
 	}
 
 	// if addVhostMount is true, we add a volume mount for the vhost device
-	if plan.Config.AddVhostMount {
+	if config.AddVhostMount {
 		deviceNodes = append(deviceNodes, &cdispec.DeviceNode{
 			Path:     "/dev/vhost-net",
 			HostPath: "/dev/vhost-net",
@@ -462,65 +687,25 @@ func (s *Manager) applyConfigOnDevice(ctx context.Context, ifNameIndex *int, cla
 	}
 
 	// Add RDMA character devices if applicable
-	rdmaDeviceNodes, rdmaEnvs, err := s.handleRDMADevice(ctx, plan.Device, plan.PCIAddress, plan.Result.Device)
+	rdmaDeviceNodes, rdmaEnvs, err := s.handleRDMADevice(ctx, rdmaCapable, pciAddress, deviceName)
 	if err != nil {
-		return nil, restoreDriverOnError(fmt.Errorf("error handling RDMA device: %w", err))
+		return nil, fmt.Errorf("error handling RDMA device: %w", err)
 	}
 	deviceNodes = append(deviceNodes, rdmaDeviceNodes...)
 	envs = append(envs, rdmaEnvs...)
 
-	edits := &cdispec.ContainerEdits{
+	return &cdispec.ContainerEdits{
 		Env:         envs,
 		DeviceNodes: deviceNodes,
-	}
-
-	ifName := plan.Config.IfName
-	// if the device name is not set, we use the default interface prefix
-	// and the interface index, we also bump the index.
-	if consts.IsStandaloneMode(s.configurationMode) && ifName == "" {
-		ifName = fmt.Sprintf("%s%d", s.defaultInterfacePrefix, *ifNameIndex)
-		*ifNameIndex++
-	}
-
-	metadataAttributes := buildMetadataAttributes(plan.Device.Attributes, ifName)
-
-	preparedDevice := &drasriovtypes.PreparedDevice{
-		ClaimNamespacedName: kubeletplugin.NamespacedObject{
-			NamespacedName: k8stypes.NamespacedName{
-				Name:      claim.Name,
-				Namespace: claim.Namespace,
-			},
-			UID: claim.UID,
-		},
-		Device: drapbv1.Device{
-			RequestNames: []string{plan.Result.Request},
-			PoolName:     plan.Result.Pool,
-			DeviceName:   plan.Result.Device,
-			CdiDeviceIds: []string{s.cdi.GetClaimDevices(string(claim.UID), plan.Result.Device), s.cdi.GetPodSpecName(string(claim.Status.ReservedFor[0].UID))},
-		},
-		ContainerEdits:     &cdiapi.ContainerEdits{ContainerEdits: edits},
-		NetAttachDefConfig: plan.NetAttachDefRawConfig,
-		IfName:             ifName,
-		PciAddress:         plan.PCIAddress,
-		MultusDeviceID:     plan.MultusDeviceID,
-		MultusNetwork:      plan.MultusNetwork,
-		MultusResourceName: plan.MultusResourceName,
-		DeviceAttributes:   metadataAttributes,
-		PodUID:             string(claim.Status.ReservedFor[0].UID),
-		Config:             plan.Config,
-		OriginalDriver:     originalDriver,
-		ShareID:            (*string)(plan.Result.ShareID),
-	}
-
-	return preparedDevice, nil
+	}, nil
 }
 
 // handleRDMADevice handles RDMA device configuration and returns device nodes, environment variables, or an error
-func (s *Manager) handleRDMADevice(ctx context.Context, device resourceapi.Device, pciAddress, deviceName string) ([]*cdispec.DeviceNode, []string, error) {
+func (s *Manager) handleRDMADevice(ctx context.Context, rdmaCapable *bool, pciAddress, deviceName string) ([]*cdispec.DeviceNode, []string, error) {
 	logger := klog.FromContext(ctx).WithName("handleRDMADevice")
 
 	// Check if device is RDMA capable
-	if rdmaCapableAttr, ok := device.Attributes[consts.AttributeRDMACapable]; !ok || rdmaCapableAttr.BoolValue == nil || !*rdmaCapableAttr.BoolValue {
+	if rdmaCapable == nil || !*rdmaCapable {
 		return nil, nil, nil
 	}
 
@@ -660,70 +845,14 @@ func (s *Manager) getNetAttachDefRawConfig(ctx context.Context, namespace string
 	return netAttachDef.Spec.Config, nil
 }
 
-// Unprepare removes device-info artifacts, reverts device changes, and cleans CDI specs.
-func (s *Manager) Unprepare(claimUID string, preparedDevices drasriovtypes.PreparedDevices) error {
-	var errs []error
-
-	if err := s.cleanDeviceInfoFilesForPreparedDevicesIfNeeded(context.Background(), preparedDevices); err != nil {
-		errs = append(errs, fmt.Errorf("unable to clean device-info files for claim: %v", err))
-	}
-
-	if err := s.unprepareDevices(preparedDevices); err != nil {
-		errs = append(errs, fmt.Errorf("unprepare failed: %v", err))
-	}
-
-	err := s.cdi.DeleteSpecFile(claimUID)
-	if err != nil {
-		errs = append(errs, fmt.Errorf("unable to delete CDI spec file for PodUID: %v", err))
-	}
-
-	if len(preparedDevices) > 0 && preparedDevices[0] != nil && preparedDevices[0].PodUID != "" {
-		err = s.cdi.DeleteSpecFile(preparedDevices[0].PodUID)
-		if err != nil {
-			errs = append(errs, fmt.Errorf("unable to delete CDI spec file for PodUID: %v", err))
-		}
-	}
-
-	if len(errs) > 0 {
-		return errors.Join(errs...)
-	}
-	return nil
-}
-
-// unprepareDevices reverts the driver configuration for the prepared devices
-func (s *Manager) unprepareDevices(preparedDevices drasriovtypes.PreparedDevices) error {
-	logger := klog.FromContext(context.Background()).WithName("unprepareDevices")
-	var errs []error
-	for _, preparedDevice := range preparedDevices {
-		if preparedDevice == nil {
-			logger.V(2).Info("Skipping nil prepared device entry during unprepare")
-			continue
-		}
-		if preparedDevice.Config == nil {
-			logger.V(2).Info("Skipping prepared device with nil config during unprepare", "device", preparedDevice.PciAddress)
-			continue
-		}
-		// Restore original driver if a driver change was made
-		if preparedDevice.Config.Driver != "" {
-			if err := host.GetHelpers().RestoreDeviceDriver(preparedDevice.PciAddress, preparedDevice.OriginalDriver); err != nil {
-				logger.Error(err, "Failed to restore original driver for device", "device", preparedDevice.PciAddress, "originalDriver", preparedDevice.OriginalDriver)
-				errs = append(errs, fmt.Errorf("failed to restore original driver for device %s: %w", preparedDevice.PciAddress, err))
-				continue
-			}
-			logger.V(2).Info("Successfully restored original driver for device", "device", preparedDevice.PciAddress, "originalDriver", preparedDevice.OriginalDriver)
-		}
-	}
-	return errors.Join(errs...)
-}
-
 // GetAdvertisedDevices returns only devices that are matched by a policy.
 func (s *Manager) GetAdvertisedDevices() drasriovtypes.AllocatableDevices {
-	s.devicesMu.RLock()
-	defer s.devicesMu.RUnlock()
+	s.inventoryMu.RLock()
+	defer s.inventoryMu.RUnlock()
 	result := make(drasriovtypes.AllocatableDevices, len(s.policyAttrKeys))
 	for name := range s.policyAttrKeys {
 		if device, exists := s.allocatable[name]; exists {
-			result[name] = device
+			result[name] = *device.DeepCopy()
 		}
 	}
 	return result
@@ -737,7 +866,7 @@ func (s *Manager) UpdatePolicyDevices(ctx context.Context, policyDevices map[str
 	logger := klog.FromContext(ctx).WithName("UpdatePolicyDevices")
 	logger.V(2).Info("Updating policy devices", "policyDeviceCount", len(policyDevices))
 
-	s.devicesMu.Lock()
+	s.inventoryMu.Lock()
 	changesMade := false
 
 	// Clear policy attributes from devices no longer in the policy set
@@ -771,8 +900,6 @@ func (s *Manager) UpdatePolicyDevices(ctx context.Context, policyDevices map[str
 			continue
 		}
 
-		// Readers may be preparing a VF with the previous mapping.
-		device.Attributes = maps.Clone(device.Attributes)
 		if device.Attributes == nil {
 			device.Attributes = make(map[resourceapi.QualifiedName]resourceapi.DeviceAttribute)
 		}
@@ -814,7 +941,7 @@ func (s *Manager) UpdatePolicyDevices(ctx context.Context, policyDevices map[str
 
 	total, advertised := len(s.allocatable), len(s.policyAttrKeys)
 	callback := s.republishCallback
-	s.devicesMu.Unlock()
+	s.inventoryMu.Unlock()
 	if !changesMade {
 		logger.V(2).Info("No changes to policy devices")
 		return nil
@@ -845,7 +972,6 @@ func (s *Manager) clearPolicyAttributes(deviceName string) bool {
 		return false
 	}
 
-	device.Attributes = maps.Clone(device.Attributes)
 	for key := range oldKeys {
 		delete(device.Attributes, key)
 	}
@@ -887,7 +1013,36 @@ func buildMetadataAttributes(attrs map[resourceapi.QualifiedName]resourceapi.Dev
 
 // SetRepublishCallback sets the callback function to trigger resource republishing
 func (s *Manager) SetRepublishCallback(callback func(context.Context) error) {
-	s.devicesMu.Lock()
-	defer s.devicesMu.Unlock()
+	s.inventoryMu.Lock()
+	defer s.inventoryMu.Unlock()
 	s.republishCallback = callback
+}
+
+func (s *Manager) claimInputs(ctx context.Context, claim *resourceapi.ResourceClaim) (drasriovtypes.AllocatableDevices, map[string]*configapi.VfConfig, error) {
+	logger := klog.FromContext(ctx)
+	allocation := claim.Status.Allocation.Devices
+	// Resolve eligibility and prepare from the same snapshot of the allocated VFs.
+	claimDevices := make(drasriovtypes.AllocatableDevices, len(allocation.Results))
+	s.inventoryMu.RLock()
+	for _, result := range allocation.Results {
+		if device, ok := s.allocatable[result.Device]; ok && result.Driver == consts.DriverName {
+			claimDevices[result.Device] = *device.DeepCopy()
+		}
+	}
+	s.inventoryMu.RUnlock()
+
+	eligibleRequests := sets.New[string]()
+	if consts.IsMultusMode(s.configurationMode) {
+		for _, result := range allocation.Results {
+			if result.Driver != consts.DriverName {
+				continue
+			}
+			if resource, _ := s.deviceInfoIdentity(logger, claimDevices[result.Device].Attributes); resource != "" {
+				eligibleRequests.Insert(result.Request)
+			}
+		}
+	}
+
+	configs, err := getMapOfOpaqueDeviceConfigForDevice(ctx, configapi.Decoder, allocation.Config, eligibleRequests, allocation.Results, claim.Namespace)
+	return claimDevices, configs, err
 }

@@ -23,12 +23,29 @@ import (
 
 	resourceapi "k8s.io/api/resource/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
+	k8stypes "k8s.io/apimachinery/pkg/types"
 
 	"github.com/k8snetworkplumbingwg/dra-driver-sriov/pkg/consts"
 )
 
 // ErrDeviceNotAllocated means the claim's allocation does not list the device exactly once.
 var ErrDeviceNotAllocated = errors.New("device is not allocated to the claim")
+
+// ErrClaimReleased means the observed pod no longer owns the claim reservation.
+var ErrClaimReleased = errors.New("claim is no longer reserved for the pod")
+
+// WhileReservedForPod checks the pod reservation each time a status update is
+// retried. Legacy updates without a pod UID retain their claim-only check.
+func WhileReservedForPod(uid k8stypes.UID, apply ClaimStatusMutation) ClaimStatusMutation {
+	return func(claim *resourceapi.ResourceClaim) (bool, error) {
+		if uid != "" && !slices.ContainsFunc(claim.Status.ReservedFor, func(consumer resourceapi.ResourceClaimConsumerReference) bool {
+			return consumer.UID == uid
+		}) {
+			return false, ErrClaimReleased
+		}
+		return apply(claim)
+	}
+}
 
 // deviceStatusKey identifies one entry of ResourceClaim.status.devices.
 //
@@ -80,6 +97,21 @@ func UpsertDeviceStatuses(statuses []resourceapi.AllocatedDeviceStatus) ClaimSta
 			changed = true
 		}
 		return changed, nil
+	}
+}
+
+// UpsertAllocatedDeviceStatuses replays a saved prepare update. A claim may
+// have lost an allocation since prepare, so only upsert entries whose full key
+// (including share ID) still matches the latest allocation.
+func UpsertAllocatedDeviceStatuses(statuses []resourceapi.AllocatedDeviceStatus) ClaimStatusMutation {
+	return func(claim *resourceapi.ResourceClaim) (bool, error) {
+		current := make([]resourceapi.AllocatedDeviceStatus, 0, len(statuses))
+		for _, status := range statuses {
+			if key, ok := allocatedKey(claim, status); ok && key == keyOf(status) {
+				current = append(current, status)
+			}
+		}
+		return UpsertDeviceStatuses(current)(claim)
 	}
 }
 

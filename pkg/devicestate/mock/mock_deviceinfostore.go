@@ -54,6 +54,21 @@ func (mr *MockDeviceInfoStoreMockRecorder) CleanDeviceInfoForDP(resourceName, de
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CleanDeviceInfoForDP", reflect.TypeOf((*MockDeviceInfoStore)(nil).CleanDeviceInfoForDP), resourceName, deviceID)
 }
 
+// LoadDeviceInfoFromDP mocks base method.
+func (m *MockDeviceInfoStore) LoadDeviceInfoFromDP(resourceName, deviceID string) (*v1.DeviceInfo, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "LoadDeviceInfoFromDP", resourceName, deviceID)
+	ret0, _ := ret[0].(*v1.DeviceInfo)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// LoadDeviceInfoFromDP indicates an expected call of LoadDeviceInfoFromDP.
+func (mr *MockDeviceInfoStoreMockRecorder) LoadDeviceInfoFromDP(resourceName, deviceID any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LoadDeviceInfoFromDP", reflect.TypeOf((*MockDeviceInfoStore)(nil).LoadDeviceInfoFromDP), resourceName, deviceID)
+}
+
 // SaveDeviceInfoForDP mocks base method.
 func (m *MockDeviceInfoStore) SaveDeviceInfoForDP(resourceName, deviceID string, devInfo *v1.DeviceInfo) error {
 	m.ctrl.T.Helper()
