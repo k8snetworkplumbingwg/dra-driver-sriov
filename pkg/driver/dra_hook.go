@@ -215,11 +215,7 @@ func (d *Driver) prepareResourceClaim(ctx context.Context, ifNameIndex *int, cla
 			return kubeletplugin.PrepareResult{Err: fmt.Errorf("error refreshing CDI spec for claim %v: %w", claim.UID, err)}, nil
 		}
 
-		var prepared []kubeletplugin.Device
-		for _, preparedDevice := range preparedDevices {
-			prepared = append(prepared, preparedDevice.ToKubeletPluginDevice(nil))
-		}
-		return kubeletplugin.PrepareResult{Devices: prepared}, nil
+		return kubeletplugin.PrepareResult{Devices: d.podManager.ToKubeletPluginDevices(preparedDevices)}, nil
 	}
 
 	if err := d.checkClaimVFAvailability(claim); err != nil {
