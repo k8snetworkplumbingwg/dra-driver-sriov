@@ -161,6 +161,7 @@ var _ = Describe("PrepareResourceClaims status write", func() {
 		for _, vf := range vfs {
 			mockHost.EXPECT().VerifyRDMACapability(vf.PciAddress).Return(false)
 		}
+		mockHost.EXPECT().GetVdpaType(gomock.Any()).Return("").AnyTimes()
 		mockHost.EXPECT().IsIommufdAvailable().Return(false)
 		// Prepare binds each VF with the default (empty) driver config.
 		bindDelay = 0
