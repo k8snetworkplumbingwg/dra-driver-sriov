@@ -45,6 +45,26 @@ const (
 	AttributeRDMACapable   = DriverName + "/rdmaCapable"
 	AttributeInterfaceName = DriverName + "/interfaceName"
 
+	// AttributeVdpaType is the vDPA management type of the VF ("vhost" or "virtio").
+	// It is only published when the VF exposes a vDPA device.
+	AttributeVdpaType = DriverName + "/vdpaType"
+	// AttributePKey is the InfiniBand partition key of the VF.
+	// It is only published for InfiniBand links.
+	AttributePKey = DriverName + "/pKey"
+	// AttributeRepresentor is the host-side switchdev representor netdev name of
+	// the VF (e.g. "enp3s0f0_0"). It is only published for PFs that were in
+	// switchdev mode at discovery and lets tooling (e.g. tc-flower hardware
+	// offload) locate the representor. It is static per-VF topology, not claim
+	// ownership; see docs/design/representor-attributes.md for the consumer
+	// contract. The driver does not program or flush tc state on the representor.
+	AttributeRepresentor = DriverName + "/representor"
+	// AttributePhysPortName is the kernel phys_port_name of the VF representor
+	// (e.g. "pf0vf0"). It is the kernel-stable identifier of the representor and
+	// is published alongside AttributeRepresentor when phys_port_name could be
+	// read; it may be absent while AttributeRepresentor is present. See
+	// docs/design/representor-attributes.md.
+	AttributePhysPortName = DriverName + "/physPortName"
+
 	// Administrators can publish both attributes to select an existing NAD for the device.
 	AttributeNetAttachDefName      = DriverName + "/netAttachDefName"
 	AttributeNetAttachDefNamespace = DriverName + "/netAttachDefNamespace"
@@ -77,6 +97,10 @@ const (
 
 	// RDMA device constants
 	SysClassInfiniband = "/sys/class/infiniband"
+
+	// vDPA type constants (as reported via the vdpa device's bound driver)
+	VdpaTypeVhost  = "vhost"
+	VdpaTypeVirtio = "virtio"
 )
 
 // Multus annotations on NADs and Pods.
@@ -108,6 +132,10 @@ var ReservedAttributes = map[resourceapi.QualifiedName]bool{
 	AttributeStandardPciAddress: true,
 	AttributeLinkType:           true,
 	AttributeRDMACapable:        true,
+	AttributeVdpaType:           true,
+	AttributePKey:               true,
+	AttributeRepresentor:        true,
+	AttributePhysPortName:       true,
 	AttributeNUMANode:           true,
 }
 
