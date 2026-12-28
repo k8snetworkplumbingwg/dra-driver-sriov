@@ -248,6 +248,92 @@ var _ = Describe("Manager", Serial, func() {
 			err := m.unprepareDevices(preparedDevices)
 			Expect(err).NotTo(HaveOccurred())
 		})
+
+		It("should reset native VF attributes when a VF block was applied", func() {
+			preparedDevices := drasriovtypes.PreparedDevices{
+				&drasriovtypes.PreparedDevice{
+					PciAddress: "0000:01:00.1",
+					Config: &configapi.VfConfig{
+						VF: &configapi.VFLinkConfig{Trust: new(true)},
+					},
+					NativeVFAttributesOwned: true,
+					OriginalVFConfig:        &configapi.VFLinkConfig{Trust: new(false)},
+					DeviceAttributes: map[string]resourceapi.DeviceAttribute{
+						consts.AttributePfPciAddress: {StringValue: new("0000:01:00.0")},
+						consts.AttributeVFID:         {IntValue: new(int64(3))},
+					},
+				},
+			}
+
+			mockHost.EXPECT().TryGetPFInterfaceName("0000:01:00.0").Return("eth0")
+			mockHost.EXPECT().ResetVF("eth0", new(3), &configapi.VFLinkConfig{Trust: new(false)}).Return(nil)
+
+			m := &Manager{}
+			err := m.unprepareDevices(preparedDevices)
+			Expect(err).NotTo(HaveOccurred())
+		})
+
+		It("should return an error when VF reset fails and still restore the driver", func() {
+			preparedDevices := drasriovtypes.PreparedDevices{
+				&drasriovtypes.PreparedDevice{
+					PciAddress: "0000:01:00.1",
+					Config: &configapi.VfConfig{
+						Driver: "vfio-pci",
+						VF:     &configapi.VFLinkConfig{Trust: new(true)},
+					},
+					OriginalDriver:          "ixgbevf",
+					NativeVFAttributesOwned: true,
+					OriginalVFConfig:        &configapi.VFLinkConfig{Trust: new(false)},
+					DeviceAttributes: map[string]resourceapi.DeviceAttribute{
+						consts.AttributePfPciAddress: {StringValue: new("0000:01:00.0")},
+						consts.AttributeVFID:         {IntValue: new(int64(3))},
+					},
+				},
+			}
+
+			mockHost.EXPECT().TryGetPFInterfaceName("0000:01:00.0").Return("eth0")
+			mockHost.EXPECT().ResetVF("eth0", new(3), &configapi.VFLinkConfig{Trust: new(false)}).Return(fmt.Errorf("netlink failed"))
+			mockHost.EXPECT().RestoreDeviceDriver("0000:01:00.1", "ixgbevf").Return(nil)
+
+			m := &Manager{}
+			err := m.unprepareDevices(preparedDevices)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("failed to reset native VF attributes"))
+		})
+
+		It("should skip VF reset in MULTUS mode", func() {
+			preparedDevices := drasriovtypes.PreparedDevices{
+				&drasriovtypes.PreparedDevice{
+					PciAddress: "0000:01:00.1",
+					Config: &configapi.VfConfig{
+						VF: &configapi.VFLinkConfig{VLAN: new(100)},
+					},
+					DeviceAttributes: map[string]resourceapi.DeviceAttribute{
+						consts.AttributePfPciAddress: {StringValue: new("0000:01:00.0")},
+						consts.AttributeVFID:         {IntValue: new(int64(3))},
+					},
+				},
+			}
+
+			m := &Manager{configurationMode: string(consts.ConfigurationModeMultus)}
+			err := m.unprepareDevices(preparedDevices)
+			Expect(err).NotTo(HaveOccurred())
+		})
+
+		It("should not infer VF ownership from the current STANDALONE mode", func() {
+			preparedDevices := drasriovtypes.PreparedDevices{
+				&drasriovtypes.PreparedDevice{
+					PciAddress: "0000:01:00.1",
+					Config: &configapi.VfConfig{
+						VF: &configapi.VFLinkConfig{Trust: new(true)},
+					},
+				},
+			}
+
+			m := &Manager{configurationMode: string(consts.ConfigurationModeStandalone)}
+			err := m.unprepareDevices(preparedDevices)
+			Expect(err).NotTo(HaveOccurred())
+		})
 	})
 
 	Context("Unprepare", func() {
@@ -1180,6 +1266,251 @@ var _ = Describe("Manager", Serial, func() {
 			_, err := applyTestDeviceConfig(context.Background(), m, &ifNameIndex, claim, config, result)
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("error getting VFIO device file"))
+		})
+
+		It("configures native VF attributes in STANDALONE mode", func() {
+			netAttachDef := &netattdefv1.NetworkAttachmentDefinition{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-net", Namespace: "test-ns"},
+				Spec:       netattdefv1.NetworkAttachmentDefinitionSpec{Config: `{"cniVersion":"0.3.1","type":"sriov"}`},
+			}
+			m := newTestManagerWithK8sClient(netAttachDef)
+			m.defaultInterfacePrefix = "net"
+			m.configurationMode = string(consts.ConfigurationModeStandalone)
+			m.allocatable = drasriovtypes.AllocatableDevices{
+				"device1": resourceapi.Device{
+					Name: "device1",
+					Attributes: map[resourceapi.QualifiedName]resourceapi.DeviceAttribute{
+						consts.AttributePciAddress:   {StringValue: new("0000:01:00.1")},
+						consts.AttributePfPciAddress: {StringValue: new("0000:01:00.0")},
+						consts.AttributeVFID:         {IntValue: new(int64(3))},
+					},
+				},
+			}
+
+			vfLink := &configapi.VFLinkConfig{
+				VLAN:      new(100),
+				Qos:       new(1),
+				VlanProto: new(configapi.VlanProto8021q),
+				Trust:     new(true),
+			}
+			config := &configapi.VfConfig{Driver: "netdevice", NetAttachDefName: "test-net", VF: vfLink}
+			claim := &resourceapi.ResourceClaim{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-claim", Namespace: "test-ns", UID: "claim-uid"},
+				Status: resourceapi.ResourceClaimStatus{
+					ReservedFor: []resourceapi.ResourceClaimConsumerReference{{UID: "pod-uid"}},
+				},
+			}
+			result := &resourceapi.DeviceRequestAllocationResult{Device: "device1", Request: "req1", Pool: "pool1"}
+
+			mockHost.EXPECT().BindDeviceDriver("0000:01:00.1", config).Return("", nil)
+			mockHost.EXPECT().TryGetPFInterfaceName("0000:01:00.0").Return("eth0")
+			mockHost.EXPECT().ConfigureVF("eth0", new(3), vfLink).Return(&configapi.VFLinkConfig{Trust: new(false)}, nil)
+
+			ifNameIndex := 0
+			preparedDevice, err := applyTestDeviceConfig(context.Background(), m, &ifNameIndex, claim, config, result)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(preparedDevice).NotTo(BeNil())
+			Expect(preparedDevice.OriginalVFConfig).To(Equal(&configapi.VFLinkConfig{Trust: new(false)}))
+		})
+
+		It("rejects unsupported InfiniBand options before any host operation", func() {
+			m := newTestManagerWithK8sClient()
+			m.configurationMode = string(consts.ConfigurationModeStandalone)
+			m.allocatable = drasriovtypes.AllocatableDevices{
+				"device1": {Attributes: map[resourceapi.QualifiedName]resourceapi.DeviceAttribute{
+					consts.AttributeLinkType: {StringValue: new(consts.LinkTypeInfiniband)},
+				}},
+			}
+			config := &configapi.VfConfig{Driver: "netdevice", NetAttachDefName: "test-net", VF: &configapi.VFLinkConfig{Trust: new(false)}}
+			result := &resourceapi.DeviceRequestAllocationResult{Device: "device1"}
+			index := 0
+			prepared, err := applyTestDeviceConfig(context.Background(), m, &index, &resourceapi.ResourceClaim{}, config, result)
+			Expect(prepared).To(BeNil())
+			Expect(err).To(MatchError(ContainSubstring("native InfiniBand VF configuration only supports linkState")))
+		})
+
+		It("prevents CNI from overwriting DRA-owned VF attributes", func() {
+			netAttachDef := &netattdefv1.NetworkAttachmentDefinition{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-net", Namespace: "test-ns"},
+				Spec: netattdefv1.NetworkAttachmentDefinitionSpec{Config: `{
+					"cniVersion":"0.3.1",
+					"type":"sriov",
+					"vlan":200,
+					"vlanQoS":4,
+					"vlanProto":"802.1ad",
+					"spoofchk":"off",
+					"trust":"off",
+					"min_tx_rate":10,
+					"max_tx_rate":100,
+					"link_state":"disable"
+				}`},
+			}
+			m := newTestManagerWithK8sClient(netAttachDef)
+			m.defaultInterfacePrefix = "net"
+			m.configurationMode = string(consts.ConfigurationModeStandalone)
+			m.allocatable = drasriovtypes.AllocatableDevices{
+				"device1": resourceapi.Device{
+					Name: "device1",
+					Attributes: map[resourceapi.QualifiedName]resourceapi.DeviceAttribute{
+						consts.AttributePciAddress:   {StringValue: new("0000:01:00.1")},
+						consts.AttributePfPciAddress: {StringValue: new("0000:01:00.0")},
+						consts.AttributeVFID:         {IntValue: new(int64(3))},
+					},
+				},
+			}
+
+			vfLink := &configapi.VFLinkConfig{
+				VLAN:      new(100),
+				Qos:       new(1),
+				VlanProto: new(configapi.VlanProto8021q),
+				SpoofChk:  new(true),
+				Trust:     new(true),
+				MinTxRate: new(20),
+				MaxTxRate: new(200),
+				LinkState: new(configapi.LinkStateEnable),
+			}
+			config := &configapi.VfConfig{NetAttachDefName: "test-net", VF: vfLink}
+			claim := &resourceapi.ResourceClaim{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-claim", Namespace: "test-ns", UID: "claim-uid"},
+				Status:     resourceapi.ResourceClaimStatus{ReservedFor: []resourceapi.ResourceClaimConsumerReference{{UID: "pod-uid"}}},
+			}
+			result := &resourceapi.DeviceRequestAllocationResult{Device: "device1", Request: "req1", Pool: "pool1"}
+
+			mockHost.EXPECT().BindDeviceDriver("0000:01:00.1", config).Return("", nil)
+			mockHost.EXPECT().TryGetPFInterfaceName("0000:01:00.0").Return("eth0")
+			mockHost.EXPECT().ConfigureVF("eth0", new(3), vfLink).Return(&configapi.VFLinkConfig{}, nil)
+
+			ifNameIndex := 0
+			preparedDevice, err := applyTestDeviceConfig(context.Background(), m, &ifNameIndex, claim, config, result)
+			Expect(err).NotTo(HaveOccurred())
+
+			var cniConfig map[string]interface{}
+			Expect(json.Unmarshal([]byte(preparedDevice.NetAttachDefConfig), &cniConfig)).To(Succeed())
+			Expect(cniConfig).NotTo(HaveKey("vlan"))
+			Expect(cniConfig).NotTo(HaveKey("vlanQoS"))
+			Expect(cniConfig).NotTo(HaveKey("vlanProto"))
+			Expect(cniConfig).NotTo(HaveKey("spoofchk"))
+			Expect(cniConfig).NotTo(HaveKey("trust"))
+			Expect(cniConfig).NotTo(HaveKey("min_tx_rate"))
+			Expect(cniConfig).NotTo(HaveKey("max_tx_rate"))
+			Expect(cniConfig).NotTo(HaveKey("link_state"))
+			Expect(cniConfig).To(HaveKeyWithValue("deviceID", "0000:01:00.1"))
+		})
+
+		It("resets a configured VF when later preparation fails", func() {
+			netAttachDef := &netattdefv1.NetworkAttachmentDefinition{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-net", Namespace: "test-ns"},
+				Spec:       netattdefv1.NetworkAttachmentDefinitionSpec{Config: `{"cniVersion":"0.3.1","type":"sriov"}`},
+			}
+			m := newTestManagerWithK8sClient(netAttachDef)
+			m.configurationMode = string(consts.ConfigurationModeStandalone)
+			m.allocatable = drasriovtypes.AllocatableDevices{
+				"device1": resourceapi.Device{
+					Name: "device1",
+					Attributes: map[resourceapi.QualifiedName]resourceapi.DeviceAttribute{
+						consts.AttributePciAddress:   {StringValue: new("0000:01:00.1")},
+						consts.AttributePfPciAddress: {StringValue: new("0000:01:00.0")},
+						consts.AttributeVFID:         {IntValue: new(int64(3))},
+					},
+				},
+			}
+
+			vfLink := &configapi.VFLinkConfig{Trust: new(true)}
+			config := &configapi.VfConfig{
+				Driver:           "vfio-pci",
+				NetAttachDefName: "test-net",
+				VF:               vfLink,
+			}
+			claim := &resourceapi.ResourceClaim{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-claim", Namespace: "test-ns", UID: "claim-uid"},
+				Status:     resourceapi.ResourceClaimStatus{ReservedFor: []resourceapi.ResourceClaimConsumerReference{{UID: "pod-uid"}}},
+			}
+			result := &resourceapi.DeviceRequestAllocationResult{Device: "device1", Request: "req1", Pool: "pool1"}
+
+			mockHost.EXPECT().BindDeviceDriver("0000:01:00.1", config).Return("ixgbevf", nil)
+			mockHost.EXPECT().TryGetPFInterfaceName("0000:01:00.0").Return("eth0")
+			originalVF := &configapi.VFLinkConfig{Trust: new(false)}
+			mockHost.EXPECT().ConfigureVF("eth0", new(3), vfLink).Return(originalVF, nil)
+			mockHost.EXPECT().GetVFIODeviceFile("0000:01:00.1").Return("", "", fmt.Errorf("vfio lookup failed"))
+			mockHost.EXPECT().ResetVF("eth0", new(3), originalVF).Return(nil)
+			mockHost.EXPECT().RestoreDeviceDriver("0000:01:00.1", "ixgbevf").Return(nil)
+
+			ifNameIndex := 0
+			_, err := applyTestDeviceConfig(context.Background(), m, &ifNameIndex, claim, config, result)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("error getting VFIO device file"))
+		})
+
+		It("does not configure native VF attributes in MULTUS mode", func() {
+			m := &Manager{
+				allocatable: drasriovtypes.AllocatableDevices{
+					"device1": {
+						Name: "device1",
+						Attributes: map[resourceapi.QualifiedName]resourceapi.DeviceAttribute{
+							consts.AttributePciAddress:   {StringValue: new("0000:01:00.1")},
+							consts.AttributePfPciAddress: {StringValue: new("0000:01:00.0")},
+							consts.AttributeVFID:         {IntValue: new(int64(3))},
+						},
+					},
+				},
+				configurationMode: string(consts.ConfigurationModeMultus),
+			}
+			config := &configapi.VfConfig{VF: &configapi.VFLinkConfig{VLAN: new(100)}}
+			claim := &resourceapi.ResourceClaim{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-claim", Namespace: "test-ns", UID: "claim-uid"},
+				Status: resourceapi.ResourceClaimStatus{
+					ReservedFor: []resourceapi.ResourceClaimConsumerReference{{UID: "pod-uid"}},
+				},
+			}
+			result := &resourceapi.DeviceRequestAllocationResult{Device: "device1", Request: "req1", Pool: "pool1"}
+
+			// No ConfigureVF/TryGetPFInterfaceName expectations: MULTUS mode must not touch VF attrs.
+			mockHost.EXPECT().BindDeviceDriver("0000:01:00.1", config).Return("", nil)
+
+			ifNameIndex := 0
+			preparedDevice, err := applyTestDeviceConfig(context.Background(), m, &ifNameIndex, claim, config, result)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(preparedDevice).NotTo(BeNil())
+		})
+
+		It("restores the original driver when VF attribute configuration fails", func() {
+			netAttachDef := &netattdefv1.NetworkAttachmentDefinition{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-net", Namespace: "test-ns"},
+				Spec:       netattdefv1.NetworkAttachmentDefinitionSpec{Config: `{"cniVersion":"0.3.1","type":"sriov"}`},
+			}
+			m := newTestManagerWithK8sClient(netAttachDef)
+			m.defaultInterfacePrefix = "net"
+			m.configurationMode = string(consts.ConfigurationModeStandalone)
+			m.allocatable = drasriovtypes.AllocatableDevices{
+				"device1": resourceapi.Device{
+					Name: "device1",
+					Attributes: map[resourceapi.QualifiedName]resourceapi.DeviceAttribute{
+						consts.AttributePciAddress:   {StringValue: new("0000:01:00.1")},
+						consts.AttributePfPciAddress: {StringValue: new("0000:01:00.0")},
+						consts.AttributeVFID:         {IntValue: new(int64(3))},
+					},
+				},
+			}
+
+			vfLink := &configapi.VFLinkConfig{Trust: new(true)}
+			config := &configapi.VfConfig{Driver: "vfio-pci", NetAttachDefName: "test-net", VF: vfLink}
+			claim := &resourceapi.ResourceClaim{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-claim", Namespace: "test-ns", UID: "claim-uid"},
+				Status: resourceapi.ResourceClaimStatus{
+					ReservedFor: []resourceapi.ResourceClaimConsumerReference{{UID: "pod-uid"}},
+				},
+			}
+			result := &resourceapi.DeviceRequestAllocationResult{Device: "device1", Request: "req1", Pool: "pool1"}
+
+			mockHost.EXPECT().BindDeviceDriver("0000:01:00.1", config).Return("ixgbevf", nil)
+			mockHost.EXPECT().TryGetPFInterfaceName("0000:01:00.0").Return("eth0")
+			mockHost.EXPECT().ConfigureVF("eth0", new(3), vfLink).Return(nil, fmt.Errorf("netlink failed"))
+			mockHost.EXPECT().RestoreDeviceDriver("0000:01:00.1", "ixgbevf").Return(nil)
+
+			ifNameIndex := 0
+			_, err := applyTestDeviceConfig(context.Background(), m, &ifNameIndex, claim, config, result)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("failed to configure VF attributes"))
 		})
 	})
 

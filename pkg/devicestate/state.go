@@ -247,21 +247,36 @@ func (s *Manager) prepareDevices(ctx context.Context, ifNameIndex *int,
 	preparedDevices := make(drasriovtypes.PreparedDevices, 0, len(plans))
 	var driverChanges drasriovtypes.PreparedDevices
 	for _, plan := range plans {
+		vfAttributesOwned := consts.IsStandaloneMode(s.configurationMode) && plan.Config.VF != nil
 		var saved *drasriovtypes.PreparedDevice
-		if checkpointFunc != nil && plan.Config.Driver != "" {
-			originalDriver, err := host.GetHelpers().GetDriverByBusAndDevice(plan.PCIAddress)
-			if err != nil {
-				return nil, fmt.Errorf("read original driver for device %s: %w", plan.PCIAddress, err)
-			}
-
+		if checkpointFunc != nil && (plan.Config.Driver != "" || vfAttributesOwned) {
 			saved = &drasriovtypes.PreparedDevice{
-				PciAddress:     plan.PCIAddress,
-				Config:         plan.Config,
-				OriginalDriver: originalDriver,
+				PciAddress: plan.PCIAddress,
+				Config:     plan.Config,
+			}
+			if plan.Config.Driver != "" {
+				originalDriver, err := host.GetHelpers().GetDriverByBusAndDevice(plan.PCIAddress)
+				if err != nil {
+					return nil, fmt.Errorf("read original driver for device %s: %w", plan.PCIAddress, err)
+				}
+				saved.OriginalDriver = originalDriver
+			}
+			if vfAttributesOwned {
+				pfName, vfIndex, err := resolveVFTargetFromQualified(plan.Device.Attributes)
+				if err != nil {
+					return nil, fmt.Errorf("resolve VF attributes target for device %s: %w", plan.PCIAddress, err)
+				}
+				original, err := host.GetHelpers().SnapshotVFAttributes(pfName, vfIndex, plan.Config.VF)
+				if err != nil {
+					return nil, fmt.Errorf("snapshot VF attributes for device %s: %w", plan.PCIAddress, err)
+				}
+				saved.NativeVFAttributesOwned = true
+				saved.OriginalVFConfig = original
+				saved.DeviceAttributes = buildMetadataAttributes(plan.Device.Attributes, "")
 			}
 			driverChanges = append(driverChanges, saved)
 			if err := checkpointFunc(driverChanges); err != nil {
-				return nil, fmt.Errorf("checkpoint original driver for device %s: %w", plan.PCIAddress, err)
+				return nil, fmt.Errorf("checkpoint prepare state for device %s: %w", plan.PCIAddress, err)
 			}
 		}
 
@@ -277,6 +292,10 @@ func (s *Manager) prepareDevices(ctx context.Context, ifNameIndex *int,
 		}
 		if saved != nil {
 			preparedDevice.OriginalDriver = saved.OriginalDriver
+			if saved.NativeVFAttributesOwned {
+				preparedDevice.NativeVFAttributesOwned = true
+				preparedDevice.OriginalVFConfig = saved.OriginalVFConfig
+			}
 		}
 
 		preparedDevices = append(preparedDevices, preparedDevice)
@@ -292,6 +311,15 @@ func (s *Manager) planDevicePreparation(ctx context.Context, namespace string, c
 	device, exist := claimDevices[result.Device]
 	if !exist {
 		return drasriovtypes.DevicePreparation{}, fmt.Errorf("device %s not found in allocatable devices", result.Device)
+	}
+	// Reject unsupported native options before persisting cleanup metadata or
+	// binding a driver. MULTUS leaves VF configuration to its CNI plugin.
+	if consts.IsStandaloneMode(s.configurationMode) && config.VF != nil {
+		if linkType := device.Attributes[consts.AttributeLinkType].StringValue; linkType != nil {
+			if err := config.VF.ValidateLinkType(*linkType); err != nil {
+				return drasriovtypes.DevicePreparation{}, fmt.Errorf("cannot configure native VF attributes for device %s: %w", result.Device, err)
+			}
+		}
 	}
 	// if in multus mode, we try to get the multus resource name and device ID from the device attributes
 	var multusResourceName string
@@ -344,6 +372,12 @@ func (s *Manager) planDevicePreparation(ctx context.Context, namespace string, c
 		if err != nil {
 			return drasriovtypes.DevicePreparation{}, fmt.Errorf("error converting net attach def config to sriov-cni format: %w", err)
 		}
+		if config.VF != nil {
+			netAttachDefRawConfig, err = drasriovtypes.RemoveOwnedVFAttributesFromNetConf(netAttachDefRawConfig, config.VF)
+			if err != nil {
+				return drasriovtypes.DevicePreparation{}, fmt.Errorf("error removing DRA-owned VF attributes from sriov-cni config: %w", err)
+			}
+		}
 	}
 
 	return drasriovtypes.DevicePreparation{
@@ -377,12 +411,41 @@ func (s *Manager) applyConfigOnDevice(ctx context.Context, ifNameIndex *int, cla
 		}
 		return cause
 	}
+	var configuredVFPFName string
+	var configuredVFIndex *int
+	var originalVFConfig *configapi.VFLinkConfig
+	rollbackOnError := func(cause error) error {
+		if originalVFConfig != nil {
+			if resetErr := resetVFAttributesAtTarget(logger, plan.PCIAddress, configuredVFPFName, configuredVFIndex, originalVFConfig); resetErr != nil {
+				cause = fmt.Errorf("%w; additionally failed to reset native VF attributes: %v", cause, resetErr)
+			}
+		}
+		return restoreDriverOnError(cause)
+	}
 
 	// Ensure that the kernel module are loaded if the user request vhost mounts
 	if plan.Config.AddVhostMount {
 		if err := host.GetHelpers().EnsureVhostModulesLoaded(); err != nil {
 			return nil, restoreDriverOnError(fmt.Errorf("failed to ensure vhost modules are loaded: %w", err))
 		}
+	}
+
+	// Apply native VF link attributes (vlan/spoofchk/trust/rate/link_state) via
+	// netlink. This is only done in STANDALONE mode; in MULTUS mode sriov-cni owns
+	// VF configuration and applying it here would conflict.
+	if consts.IsStandaloneMode(s.configurationMode) && plan.Config.VF != nil {
+		pfName, vfIndex, err := resolveVFTargetFromQualified(plan.Device.Attributes)
+		if err != nil {
+			return nil, rollbackOnError(fmt.Errorf("cannot configure VF attributes: %w", err))
+		}
+		logger.V(2).Info("Configuring native VF attributes", "pf", pfName, "vf", *vfIndex)
+		configuredVFPFName = pfName
+		configuredVFIndex = vfIndex
+		original, err := host.GetHelpers().ConfigureVF(pfName, vfIndex, plan.Config.VF)
+		if err != nil {
+			return nil, rollbackOnError(fmt.Errorf("failed to configure VF attributes on %s vf %d: %w", pfName, *vfIndex, err))
+		}
+		originalVFConfig = original
 	}
 
 	// create environment variables
@@ -398,7 +461,7 @@ func (s *Manager) applyConfigOnDevice(ctx context.Context, ifNameIndex *int, cla
 	if plan.Config.Driver == "vfio-pci" {
 		devFileHost, devFileContainer, err := host.GetHelpers().GetVFIODeviceFile(plan.PCIAddress)
 		if err != nil {
-			return nil, restoreDriverOnError(fmt.Errorf("error getting VFIO device file for device %s: %w", plan.PCIAddress, err))
+			return nil, rollbackOnError(fmt.Errorf("error getting VFIO device file for device %s: %w", plan.PCIAddress, err))
 		}
 
 		// Add VFIO device node
@@ -424,7 +487,7 @@ func (s *Manager) applyConfigOnDevice(ctx context.Context, ifNameIndex *int, cla
 		if s.iommuAvailable {
 			cdevPath, err = host.GetHelpers().GetVFIOCdevPath(plan.PCIAddress)
 			if err != nil {
-				return nil, restoreDriverOnError(fmt.Errorf("error getting VFIO cdev for device %s: %w", plan.PCIAddress, err))
+				return nil, rollbackOnError(fmt.Errorf("error getting VFIO cdev for device %s: %w", plan.PCIAddress, err))
 			}
 			if cdevPath != "" {
 				deviceNodes = append(deviceNodes, &cdispec.DeviceNode{
@@ -464,7 +527,7 @@ func (s *Manager) applyConfigOnDevice(ctx context.Context, ifNameIndex *int, cla
 	// Add RDMA character devices if applicable
 	rdmaDeviceNodes, rdmaEnvs, err := s.handleRDMADevice(ctx, plan.Device, plan.PCIAddress, plan.Result.Device)
 	if err != nil {
-		return nil, restoreDriverOnError(fmt.Errorf("error handling RDMA device: %w", err))
+		return nil, rollbackOnError(fmt.Errorf("error handling RDMA device: %w", err))
 	}
 	deviceNodes = append(deviceNodes, rdmaDeviceNodes...)
 	envs = append(envs, rdmaEnvs...)
@@ -498,21 +561,76 @@ func (s *Manager) applyConfigOnDevice(ctx context.Context, ifNameIndex *int, cla
 			DeviceName:   plan.Result.Device,
 			CdiDeviceIds: []string{s.cdi.GetClaimDevices(string(claim.UID), plan.Result.Device), s.cdi.GetPodSpecName(string(claim.Status.ReservedFor[0].UID))},
 		},
-		ContainerEdits:     &cdiapi.ContainerEdits{ContainerEdits: edits},
-		NetAttachDefConfig: plan.NetAttachDefRawConfig,
-		IfName:             ifName,
-		PciAddress:         plan.PCIAddress,
-		MultusDeviceID:     plan.MultusDeviceID,
-		MultusNetwork:      plan.MultusNetwork,
-		MultusResourceName: plan.MultusResourceName,
-		DeviceAttributes:   metadataAttributes,
-		PodUID:             string(claim.Status.ReservedFor[0].UID),
-		Config:             plan.Config,
-		OriginalDriver:     originalDriver,
-		ShareID:            (*string)(plan.Result.ShareID),
+		ContainerEdits:          &cdiapi.ContainerEdits{ContainerEdits: edits},
+		NetAttachDefConfig:      plan.NetAttachDefRawConfig,
+		IfName:                  ifName,
+		PciAddress:              plan.PCIAddress,
+		MultusDeviceID:          plan.MultusDeviceID,
+		MultusNetwork:           plan.MultusNetwork,
+		MultusResourceName:      plan.MultusResourceName,
+		DeviceAttributes:        metadataAttributes,
+		PodUID:                  string(claim.Status.ReservedFor[0].UID),
+		Config:                  plan.Config,
+		OriginalDriver:          originalDriver,
+		ShareID:                 (*string)(plan.Result.ShareID),
+		NativeVFAttributesOwned: consts.IsStandaloneMode(s.configurationMode) && plan.Config.VF != nil,
+		OriginalVFConfig:        originalVFConfig,
 	}
 
 	return preparedDevice, nil
+}
+
+// resetVFAttributes writes back the native VF attribute snapshot taken before
+// prepare and returns errors so unprepare can report stuck devices.
+func resetVFAttributes(logger klog.Logger, preparedDevice *drasriovtypes.PreparedDevice) error {
+	if preparedDevice.OriginalVFConfig == nil {
+		return fmt.Errorf("cannot reset native VF attributes for %s: missing original attribute snapshot", preparedDevice.PciAddress)
+	}
+	pfName, vfIndex, err := resolveVFTargetFromString(preparedDevice.DeviceAttributes)
+	if err != nil {
+		return fmt.Errorf("cannot reset native VF attributes for %s: %w", preparedDevice.PciAddress, err)
+	}
+	return resetVFAttributesAtTarget(logger, preparedDevice.PciAddress, pfName, vfIndex, preparedDevice.OriginalVFConfig)
+}
+
+func resetVFAttributesAtTarget(logger klog.Logger, pciAddress, pfName string, vfIndex *int, restore *configapi.VFLinkConfig) error {
+	if err := host.GetHelpers().ResetVF(pfName, vfIndex, restore); err != nil {
+		return fmt.Errorf("failed to reset native VF attributes for %s on %s vf %d: %w", pciAddress, pfName, *vfIndex, err)
+	}
+	logger.V(2).Info("Reset native VF attributes", "device", pciAddress, "pf", pfName, "vf", *vfIndex)
+	return nil
+}
+
+func resolveVFTargetFromQualified(attributes map[resourceapi.QualifiedName]resourceapi.DeviceAttribute) (string, *int, error) {
+	pfPciAttr, pfFound := attributes[consts.AttributePfPciAddress]
+	vfIDAttr, vfFound := attributes[consts.AttributeVFID]
+	return resolveVFTarget(pfPciAttr, pfFound, vfIDAttr, vfFound)
+}
+
+func resolveVFTargetFromString(attributes map[string]resourceapi.DeviceAttribute) (string, *int, error) {
+	pfPciAttr, pfFound := attributes[consts.AttributePfPciAddress]
+	vfIDAttr, vfFound := attributes[consts.AttributeVFID]
+	return resolveVFTarget(pfPciAttr, pfFound, vfIDAttr, vfFound)
+}
+
+func resolveVFTarget(
+	pfPciAttr resourceapi.DeviceAttribute,
+	pfFound bool,
+	vfIDAttr resourceapi.DeviceAttribute,
+	vfFound bool,
+) (string, *int, error) {
+	if !pfFound || pfPciAttr.StringValue == nil {
+		return "", nil, fmt.Errorf("missing PF PCI address attribute")
+	}
+	pfName := host.GetHelpers().TryGetPFInterfaceName(*pfPciAttr.StringValue)
+	if pfName == "" {
+		return "", nil, fmt.Errorf("unable to resolve PF interface name for %s", *pfPciAttr.StringValue)
+	}
+	if !vfFound || vfIDAttr.IntValue == nil {
+		return "", nil, fmt.Errorf("missing VF ID attribute")
+	}
+	vfIndex := int(*vfIDAttr.IntValue)
+	return pfName, &vfIndex, nil
 }
 
 // handleRDMADevice handles RDMA device configuration and returns device nodes, environment variables, or an error
@@ -702,6 +820,18 @@ func (s *Manager) unprepareDevices(preparedDevices drasriovtypes.PreparedDevices
 		if preparedDevice.Config == nil {
 			logger.V(2).Info("Skipping prepared device with nil config during unprepare", "device", preparedDevice.PciAddress)
 			continue
+		}
+		// Ownership is recorded when the VF attributes are applied. Do not infer it
+		// from the current mode, which may have changed since prepare.
+		if preparedDevice.NativeVFAttributesOwned {
+			// A failed reset leaves the VF with claim-specific attributes, so report it
+			// and let kubelet retry Unprepare. The driver restore below still runs.
+			if err := resetVFAttributes(logger, preparedDevice); err != nil {
+				logger.Error(err, "Failed to reset native VF attributes", "device", preparedDevice.PciAddress)
+				errs = append(errs, err)
+			}
+		} else if preparedDevice.Config.VF != nil {
+			logger.V(2).Info("Skipping VF attribute reset because native attributes are not owned", "device", preparedDevice.PciAddress)
 		}
 		// Restore original driver if a driver change was made
 		if preparedDevice.Config.Driver != "" {
