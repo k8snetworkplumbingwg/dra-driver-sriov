@@ -11,9 +11,12 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/containernetworking/cni/libcni"
+	cniutils "github.com/containernetworking/cni/pkg/utils"
+	nadutils "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/utils"
+
 	resourceapi "k8s.io/api/resource/v1"
 	k8stypes "k8s.io/apimachinery/pkg/types"
-	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/dynamic-resource-allocation/kubeletplugin"
 	"k8s.io/klog/v2"
 	drapbv1 "k8s.io/kubelet/pkg/apis/dra/v1beta1"
@@ -46,6 +49,7 @@ type Manager struct {
 	// device key also indicates that the device is advertised (policy-matched).
 	policyAttrKeys    map[string]map[resourceapi.QualifiedName]bool
 	configurationMode string
+	nodeName          string
 	iommuAvailable    bool
 }
 
@@ -61,7 +65,7 @@ func NewManager(config *drasriovtypes.Config, cdi *cdi.Handler, deviceInfoStore 
 		return nil, fmt.Errorf("cdi handler must not be nil")
 	}
 
-	configurationMode, err := normalizeConfigurationMode(config.Flags.ConfigurationMode)
+	configurationMode, err := NormalizeConfigurationMode(config.Flags.ConfigurationMode)
 	if err != nil {
 		return nil, err
 	}
@@ -82,6 +86,7 @@ func NewManager(config *drasriovtypes.Config, cdi *cdi.Handler, deviceInfoStore 
 		deviceInfoStore:        deviceInfoStore,
 		allocatable:            allocatable,
 		configurationMode:      configurationMode,
+		nodeName:               config.Flags.NodeName,
 		iommuAvailable:         host.GetHelpers().IsIommufdAvailable(),
 	}
 
@@ -95,8 +100,8 @@ func (s *Manager) GetAllocatableDevices() drasriovtypes.AllocatableDevices {
 	return maps.Clone(s.allocatable)
 }
 
-// normalizeConfigurationMode validates the configured mode and applies defaulting.
-func normalizeConfigurationMode(mode string) (string, error) {
+// NormalizeConfigurationMode validates the configured mode and applies defaulting.
+func NormalizeConfigurationMode(mode string) (string, error) {
 	switch {
 	case consts.IsStandaloneMode(mode):
 		return string(consts.ConfigurationModeStandalone), nil
@@ -117,47 +122,21 @@ func (s *Manager) GetAllocatableDeviceByName(deviceName string) (resourceapi.Dev
 
 // PrepareDevicesForClaim prepares the devices for a given claim
 // It will return the prepared devices for the claim
-func (s *Manager) PrepareDevicesForClaim(ctx context.Context, ifNameIndex *int, claim *resourceapi.ResourceClaim) (drasriovtypes.PreparedDevices, error) {
-	return s.PrepareDevicesForClaimWithCheckpoint(ctx, ifNameIndex, claim, nil)
+func (s *Manager) PrepareDevicesForClaim(ctx context.Context, ifNameIndex *int, claim *resourceapi.ResourceClaim, resolved *ResolvedClaimConfiguration) (drasriovtypes.PreparedDevices, error) {
+	return s.PrepareDevicesForClaimWithCheckpoint(ctx, ifNameIndex, claim, resolved, nil)
 }
 
 // PrepareDevicesForClaimWithCheckpoint prepares the devices and their artifacts for a claim.
 // If supplied, checkpointFunc must persist the devices it receives as pending cleanup.
 // It receives the original driver records before each bind and the full prepared devices
 // before artifacts are written. After the first successful checkpoint, the caller owns rollback.
-func (s *Manager) PrepareDevicesForClaimWithCheckpoint(ctx context.Context, ifNameIndex *int, claim *resourceapi.ResourceClaim, checkpointFunc func(drasriovtypes.PreparedDevices) error) (drasriovtypes.PreparedDevices, error) {
+func (s *Manager) PrepareDevicesForClaimWithCheckpoint(ctx context.Context, ifNameIndex *int, claim *resourceapi.ResourceClaim, resolved *ResolvedClaimConfiguration, checkpointFunc func(drasriovtypes.PreparedDevices) error) (drasriovtypes.PreparedDevices, error) {
 	logger := klog.FromContext(ctx).WithName("PrepareDevicesForClaim")
 
-	allocation := claim.Status.Allocation.Devices
-	// Resolve eligibility and prepare from the same snapshot of the allocated VFs.
-	claimDevices := make(drasriovtypes.AllocatableDevices, len(allocation.Results))
-	s.devicesMu.RLock()
-	for _, result := range allocation.Results {
-		if device, ok := s.allocatable[result.Device]; ok && result.Driver == consts.DriverName {
-			claimDevices[result.Device] = device
-		}
+	if resolved == nil {
+		return nil, fmt.Errorf("resolved claim configuration is required")
 	}
-	s.devicesMu.RUnlock()
-
-	eligibleRequests := sets.New[string]()
-	if consts.IsMultusMode(s.configurationMode) {
-		for _, result := range allocation.Results {
-			if result.Driver != consts.DriverName {
-				continue
-			}
-			if _, _, eligible := extractMultusDeviceInfoAttrs(logger, claimDevices[result.Device].Attributes); eligible {
-				eligibleRequests.Insert(result.Request)
-			}
-		}
-	}
-
-	resultsConfig, err := getMapOfOpaqueDeviceConfigForDevice(ctx, configapi.Decoder, allocation.Config, eligibleRequests, allocation.Results, claim.Namespace)
-	if err != nil {
-		logger.Error(err, "failed to create map of opaque device config for device", "claim", *claim)
-		return nil, fmt.Errorf("error creating map of opaque device config for device: %v", err)
-	}
-
-	preparedDevices, err := s.prepareDevices(ctx, ifNameIndex, claim, resultsConfig, claimDevices, checkpointFunc)
+	preparedDevices, err := s.prepareDevices(ctx, ifNameIndex, claim, resolved, checkpointFunc)
 	if err != nil {
 		logger.Error(err, "Prepare failed", "claim", *claim)
 		return nil, fmt.Errorf("prepare failed: %v", err)
@@ -215,33 +194,12 @@ func (s *Manager) PrepareDevicesForClaimWithCheckpoint(ctx context.Context, ifNa
 
 func (s *Manager) prepareDevices(ctx context.Context, ifNameIndex *int,
 	claim *resourceapi.ResourceClaim,
-	resultsConfig map[string]*configapi.VfConfig, claimDevices drasriovtypes.AllocatableDevices,
+	resolved *ResolvedClaimConfiguration,
 	checkpointFunc func(drasriovtypes.PreparedDevices) error) (drasriovtypes.PreparedDevices, error) {
 	logger := klog.FromContext(ctx).WithName("prepareDevices")
-	// Resolve all network inputs before touching hardware, so an invalid NAD
-	// cannot require rolling back a VF already bound for this claim.
-	var plans []drasriovtypes.DevicePreparation
-	for _, result := range claim.Status.Allocation.Devices.Results {
-		if result.Driver != consts.DriverName {
-			continue
-		}
-
-		config, ok := resultsConfig[result.Request]
-		if !ok {
-			config, ok = resultsConfig[""]
-		}
-		if !ok {
-			config = configapi.DefaultVfConfig()
-		}
-
-		// make changes if needed
-		config.Normalize()
-
-		plan, err := s.planDevicePreparation(ctx, claim.Namespace, config, result, claimDevices)
-		if err != nil {
-			return nil, fmt.Errorf("error applying config on device: %w", err)
-		}
-		plans = append(plans, plan)
+	plans, err := s.preflightDevices(ctx, ifNameIndex, claim, resolved)
+	if err != nil {
+		return nil, err
 	}
 
 	preparedDevices := make(drasriovtypes.PreparedDevices, 0, len(plans))
@@ -265,7 +223,7 @@ func (s *Manager) prepareDevices(ctx context.Context, ifNameIndex *int,
 			}
 		}
 
-		preparedDevice, err := s.applyConfigOnDevice(ctx, ifNameIndex, claim, plan, saved == nil)
+		preparedDevice, err := s.applyConfigOnDevice(ctx, claim, plan, saved == nil)
 		if err != nil {
 			logger.Error(err, "error applying config on device", "config", plan.Config, "result", plan.Result)
 			if checkpointFunc == nil {
@@ -310,7 +268,11 @@ func (s *Manager) planDevicePreparation(ctx context.Context, namespace string, c
 		return drasriovtypes.DevicePreparation{}, fmt.Errorf("resolve network for %s: %w", result.Device, err)
 	}
 
-	pciAddress := *device.Attributes[consts.AttributePciAddress].StringValue
+	pciAttr := device.Attributes[consts.AttributePciAddress]
+	if pciAttr.StringValue == nil || *pciAttr.StringValue == "" {
+		return drasriovtypes.DevicePreparation{}, fmt.Errorf("device %s has no PCI address", result.Device)
+	}
+	pciAddress := *pciAttr.StringValue
 	netAttachDefName := config.NetAttachDefName
 	if network != nil {
 		netAttachDefName = network.Name
@@ -318,31 +280,21 @@ func (s *Manager) planDevicePreparation(ctx context.Context, namespace string, c
 
 	var netAttachDefRawConfig string
 	// if in standalone mode, we get the net attach def raw config and add the deviceID (PCI address) to it
-	if consts.IsStandaloneMode(s.configurationMode) {
-		netAttachDefNamespace := cmp.Or(config.NetAttachDefNamespace, namespace)
-		if netAttachDefName == "" {
-			// The VfConfig names no NAD: fall back to the administrator's device
-			// attributes, like the automatic Multus attachment does. The
-			// namespace attribute is optional and defaults to the claim's.
-			if name, hasName := device.Attributes[consts.AttributeNetAttachDefName]; hasName && name.StringValue != nil && *name.StringValue != "" {
-				netAttachDefName = *name.StringValue
-				netAttachDefNamespace = namespace
-
-				if ns, hasNamespace := device.Attributes[consts.AttributeNetAttachDefNamespace]; hasNamespace && ns.StringValue != nil && *ns.StringValue != "" {
-					netAttachDefNamespace = *ns.StringValue
-				}
-			}
-		}
-
-		netAttachDefRawConfig, err = s.getNetAttachDefRawConfig(ctx, netAttachDefNamespace, netAttachDefName)
+	if consts.IsStandaloneMode(s.configurationMode) && (config.NetAttachDefName != "" || config.NetAttachDefNamespace != "") {
+		netAttachDefRawConfig, err = s.getNetAttachDefRawConfig(ctx, config.NetAttachDefNamespace, config.NetAttachDefName)
 		if err != nil {
 			return drasriovtypes.DevicePreparation{}, fmt.Errorf("error getting net attach def raw config: %w", err)
 		}
-
-		// add to sriov-cni compatible netconf the deviceID (PCI address)
 		netAttachDefRawConfig, err = drasriovtypes.AddDeviceIDToNetConf(netAttachDefRawConfig, pciAddress)
 		if err != nil {
 			return drasriovtypes.DevicePreparation{}, fmt.Errorf("error converting net attach def config to sriov-cni format: %w", err)
+		}
+		raw, err := nadutils.GetCNIConfigFromSpec(netAttachDefRawConfig, consts.DriverName)
+		if err != nil {
+			return drasriovtypes.DevicePreparation{}, fmt.Errorf("invalid NAD configuration: %w", err)
+		}
+		if _, err := libcni.NetworkPluginConfFromBytes(raw); err != nil {
+			return drasriovtypes.DevicePreparation{}, fmt.Errorf("invalid NAD configuration: %w", err)
 		}
 	}
 
@@ -359,7 +311,7 @@ func (s *Manager) planDevicePreparation(ctx context.Context, namespace string, c
 	}, nil
 }
 
-func (s *Manager) applyConfigOnDevice(ctx context.Context, ifNameIndex *int, claim *resourceapi.ResourceClaim, plan drasriovtypes.DevicePreparation, restoreOnError bool) (*drasriovtypes.PreparedDevice, error) {
+func (s *Manager) applyConfigOnDevice(ctx context.Context, claim *resourceapi.ResourceClaim, plan drasriovtypes.DevicePreparation, restoreOnError bool) (*drasriovtypes.PreparedDevice, error) {
 	logger := klog.FromContext(ctx).WithName("applyConfigOnDevice")
 	logger.V(3).Info("Applying config on device", "config", plan.Config, "result", plan.Result)
 
@@ -474,13 +426,7 @@ func (s *Manager) applyConfigOnDevice(ctx context.Context, ifNameIndex *int, cla
 		DeviceNodes: deviceNodes,
 	}
 
-	ifName := plan.Config.IfName
-	// if the device name is not set, we use the default interface prefix
-	// and the interface index, we also bump the index.
-	if consts.IsStandaloneMode(s.configurationMode) && ifName == "" {
-		ifName = fmt.Sprintf("%s%d", s.defaultInterfacePrefix, *ifNameIndex)
-		*ifNameIndex++
-	}
+	ifName := plan.IfName
 
 	metadataAttributes := buildMetadataAttributes(plan.Device.Attributes, ifName)
 
@@ -596,7 +542,7 @@ func (s *Manager) handleRDMADevice(ctx context.Context, device resourceapi.Devic
 //
 // In MULTUS mode, only VFs that carry the Multus
 // resource-name and device-ID identity participate. Their NAD comes from the
-// VfConfig (DeviceClass or claim) or, when that names none, from the
+// administrator-owned DeviceClass VfConfig or, when that names none, from the
 // administrator's device attributes; when both are set they must agree. VFs
 // without the Multus identity - and networks that do not use a resource-name
 // annotation - are skipped and keep their ordinary behavior.
@@ -675,13 +621,6 @@ func (s *Manager) Unprepare(claimUID string, preparedDevices drasriovtypes.Prepa
 	err := s.cdi.DeleteSpecFile(claimUID)
 	if err != nil {
 		errs = append(errs, fmt.Errorf("unable to delete CDI spec file for PodUID: %v", err))
-	}
-
-	if len(preparedDevices) > 0 && preparedDevices[0] != nil && preparedDevices[0].PodUID != "" {
-		err = s.cdi.DeleteSpecFile(preparedDevices[0].PodUID)
-		if err != nil {
-			errs = append(errs, fmt.Errorf("unable to delete CDI spec file for PodUID: %v", err))
-		}
 	}
 
 	if len(errs) > 0 {
@@ -890,4 +829,69 @@ func (s *Manager) SetRepublishCallback(callback func(context.Context) error) {
 	s.devicesMu.Lock()
 	defer s.devicesMu.Unlock()
 	s.republishCallback = callback
+}
+
+// preflightDevices resolves network inputs and names before the first host mutation.
+func (s *Manager) preflightDevices(ctx context.Context, ifNameIndex *int, claim *resourceapi.ResourceClaim, resolved *ResolvedClaimConfiguration) ([]drasriovtypes.DevicePreparation, error) {
+	mode, err := NormalizeConfigurationMode(s.configurationMode)
+	if err != nil {
+		return nil, err
+	}
+	claimDevices := s.GetAllocatableDevices()
+	used := make(map[string]bool)
+	for name, owner := range resolved.ExistingIfNames {
+		if owner != claim.UID {
+			used[name] = true
+		}
+	}
+	for _, entry := range resolved.ByKey {
+		if name := entry.Config.IfName; name != "" {
+			if used[name] {
+				return nil, fmt.Errorf("interface name %q already used in this Pod", name)
+			}
+			used[name] = true
+		}
+	}
+	var plans []drasriovtypes.DevicePreparation
+	for _, result := range claim.Status.Allocation.Devices.Results {
+		if result.Driver != consts.DriverName {
+			continue
+		}
+		entry, ok := resolved.ByKey[allocationKeyFromResult(&result)]
+		if !ok {
+			return nil, fmt.Errorf("no resolved configuration for allocation key %s", allocationKeyFromResult(&result))
+		}
+		if s.nodeName != "" && result.Pool != s.nodeName {
+			return nil, fmt.Errorf("allocation pool %q does not match local pool %q", result.Pool, s.nodeName)
+		}
+		if _, exists := claimDevices[result.Device]; !exists {
+			return nil, fmt.Errorf("device %s not found in allocatable devices", result.Device)
+		}
+		config := entry.Config.DeepCopy()
+		if err := config.Validate(mode); err != nil {
+			return nil, err
+		}
+		config.Normalize()
+		plan, err := s.planDevicePreparation(ctx, claim.Namespace, config, result, claimDevices)
+		if err != nil {
+			return nil, fmt.Errorf("error applying config on device: %w", err)
+		}
+		plan.IfName = config.IfName
+		if consts.IsStandaloneMode(s.configurationMode) && plan.IfName == "" && plan.NetAttachDefRawConfig != "" {
+			for {
+				plan.IfName = fmt.Sprintf("%s%d", s.defaultInterfacePrefix, *ifNameIndex)
+				*ifNameIndex++
+				if !used[plan.IfName] {
+					break
+				}
+			}
+			if err := cniutils.ValidateInterfaceName(plan.IfName); err != nil || strings.ContainsRune(plan.IfName, '\x00') {
+				return nil, fmt.Errorf("invalid Linux interface name %q", plan.IfName)
+			}
+			used[plan.IfName] = true
+		}
+		plans = append(plans, plan)
+	}
+
+	return plans, nil
 }

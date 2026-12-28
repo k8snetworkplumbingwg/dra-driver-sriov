@@ -86,6 +86,7 @@ type DevicePreparation struct {
 	PCIAddress            string
 	NetAttachDefName      string
 	NetAttachDefRawConfig string
+	IfName                string
 	MultusNetwork         *MultusNetwork
 	MultusResourceName    string
 	MultusDeviceID        string
@@ -163,16 +164,33 @@ type Checkpoint struct {
 	V1       *CheckpointV1     `json:"v1,omitempty"`
 }
 
+// PreparedClaimMeta records provenance for a prepared claim checkpoint entry.
+type PreparedClaimMeta struct {
+	ConfigPolicyVersion string `json:"configPolicyVersion,omitempty"`
+	ConfigFingerprint   string `json:"configFingerprint,omitempty"`
+	LegacyCleanupOnly   bool   `json:"legacyCleanupOnly,omitempty"`
+}
+
+// PreparedClaimProvenanceByClaim maps claim UID to provenance metadata.
+type PreparedClaimProvenanceByClaim map[k8stypes.UID]PreparedClaimMeta
+
+// PreparedClaimProvenanceByPodUID maps pod UID to per-claim provenance.
+// Downgrading to a driver without this metadata requires all claims to be cleaned
+// up first: older readers drop the field and cannot verify its checksum while provenance remains.
+type PreparedClaimProvenanceByPodUID map[k8stypes.UID]PreparedClaimProvenanceByClaim
+
 type CheckpointV1 struct {
-	PreparedClaimsByPodUID PreparedClaimsByPodUID `json:"preparedClaimsByPodUID,omitempty"`
-	ClaimsPendingCleanup   map[k8stypes.UID]bool  `json:"claimsPendingCleanup,omitempty"`
+	PreparedClaimsByPodUID  PreparedClaimsByPodUID          `json:"preparedClaimsByPodUID,omitempty"`
+	ClaimsPendingCleanup    map[k8stypes.UID]bool           `json:"claimsPendingCleanup,omitempty"`
+	PreparedClaimProvenance PreparedClaimProvenanceByPodUID `json:"preparedClaimProvenance,omitempty"`
 }
 
 func NewCheckpoint() *Checkpoint {
 	pc := &Checkpoint{
 		Checksum: 0,
 		V1: &CheckpointV1{
-			PreparedClaimsByPodUID: make(PreparedClaimsByPodUID),
+			PreparedClaimsByPodUID:  make(PreparedClaimsByPodUID),
+			PreparedClaimProvenance: make(PreparedClaimProvenanceByPodUID),
 		},
 	}
 	return pc
@@ -203,4 +221,9 @@ func (cp *Checkpoint) VerifyChecksum() error {
 		return err
 	}
 	return ck.Verify(out)
+}
+
+// IsVFIOWithoutCNI reports explicit vfio-pci configuration without saved CNI configuration.
+func (p *PreparedDevice) IsVFIOWithoutCNI() bool {
+	return p.NetAttachDefConfig == "" && p.Config != nil && p.Config.Driver == "vfio-pci"
 }

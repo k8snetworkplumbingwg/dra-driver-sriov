@@ -57,13 +57,25 @@ var _ = Describe("Multus demo fixtures", func() {
 		Expect(templates).To(HaveLen(1))
 		var template resourceapi.ResourceClaimTemplate
 		Expect(json.Unmarshal(templates[0], &template)).To(Succeed())
+		Expect(template.Spec.Spec.Devices.Config).To(BeEmpty())
+		classes := map[string]resourceapi.DeviceClass{}
+		for _, raw := range readObjects("multus-auto-attach-bond/bond.yaml", "DeviceClass") {
+			var class resourceapi.DeviceClass
+			Expect(json.Unmarshal(raw, &class)).To(Succeed())
+			classes[class.Name] = class
+		}
 		names := map[string]string{}
-		for _, config := range template.Spec.Spec.Devices.Config {
-			Expect(config.Requests).To(HaveLen(1))
+		for _, request := range template.Spec.Spec.Devices.Requests {
+			Expect(request.Exactly).NotTo(BeNil())
+			class, found := classes[request.Exactly.DeviceClassName]
+			Expect(found).To(BeTrue())
+			Expect(class.Spec.Config).To(HaveLen(1))
+			config := class.Spec.Config[0]
 			Expect(config.Opaque).NotTo(BeNil())
+			Expect(config.Opaque.Driver).To(Equal(consts.DriverName))
 			var vf configapi.VfConfig
 			Expect(json.Unmarshal(config.Opaque.Parameters.Raw, &vf)).To(Succeed())
-			names[config.Requests[0]] = vf.IfName
+			names[request.Name] = vf.IfName
 		}
 		Expect(names).To(Equal(map[string]string{"primary": "net1", "backup": "net2"}))
 

@@ -310,10 +310,10 @@ var _ = Describe("Multus automatic attachment", Label(framework.LabelMultus), Se
 		const namespace = "vf-test7"
 		const demo = "multus-integration-single-vf"
 		pod := runMultusDeployment(demo, demo+".yaml", namespace, "pod0", "")
-		nad, err := multusNADs(namespace).Get(ctx, "vf-test1", metav1.GetOptions{})
+		nad, err := multusNADs(framework.DriverNamespace).Get(ctx, "demo-multus-single-net", metav1.GetOptions{})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(nad.GetAnnotations()).To(HaveKeyWithValue(consts.MultusResourceNameAnnotation, "sriov_nic_1"))
-		Expect(pod.Annotations[consts.MultusNetworksAnnotation]).To(Equal("vf-test1"))
+		Expect(pod.Annotations[consts.MultusNetworksAnnotation]).To(Equal(framework.DriverNamespace + "/demo-multus-single-net"))
 		clients.ExpectPodLinkInterfacesExact(ctx, namespace, pod.Name, "ctr0", "lo", "eth0", "net1")
 	})
 
