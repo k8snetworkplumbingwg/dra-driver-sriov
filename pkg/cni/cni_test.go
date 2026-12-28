@@ -3,11 +3,20 @@ package cni_test
 import (
 	"bytes"
 	"context"
+	"io"
 	"os"
+	"sync"
 
-	"github.com/containerd/nri/pkg/api"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+
+	"github.com/containerd/nri/pkg/api"
+	"github.com/containernetworking/cni/libcni"
+	cnitypes "github.com/containernetworking/cni/pkg/types"
+	cni100 "github.com/containernetworking/cni/pkg/types/100"
+	resourcev1 "k8s.io/api/resource/v1"
+	"k8s.io/klog/v2"
+	"k8s.io/klog/v2/textlogger"
 
 	"github.com/k8snetworkplumbingwg/dra-driver-sriov/pkg/cni"
 	"github.com/k8snetworkplumbingwg/dra-driver-sriov/pkg/types"
@@ -115,6 +124,33 @@ var _ = Describe("CNI", func() {
 		})
 	})
 
+	Context("while the device's network data is updated", func() {
+		It("attaches and detaches without reading it", func() {
+			runtime.CNIConfig = fakeCNI{}
+			// V(3) formats the verbose lines too; the output is dropped.
+			ctx = klog.NewContext(ctx, textlogger.NewLogger(textlogger.NewConfig(textlogger.Verbosity(3), textlogger.Output(io.Discard))))
+			device := &types.PreparedDevice{
+				IfName:             "net1",
+				NetAttachDefConfig: `{"cniVersion":"1.0.0","type":"sriov","name":"net1"}`,
+			}
+
+			// The same two writes the pod manager makes for the NRI runner.
+			var wg sync.WaitGroup
+			wg.Go(func() {
+				for i := range 50 {
+					device.SetNetworkDeviceData(&resourcev1.NetworkDeviceData{InterfaceName: "net1"})
+					device.NetworkDataSeq = uint64(i + 1)
+				}
+			})
+			for range 50 {
+				_, _, err := runtime.AttachNetwork(ctx, pod, netNS, device)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(runtime.DetachNetwork(ctx, pod, netNS, device)).To(Succeed())
+			}
+			wg.Wait()
+		})
+	})
+
 	Context("RawExec", func() {
 		var rawExec *cni.RawExec
 
@@ -190,3 +226,14 @@ var _ = Describe("CNI", func() {
 		})
 	})
 })
+
+// fakeCNI answers ADD and DEL without running a plugin.
+type fakeCNI struct{ libcni.CNI }
+
+func (fakeCNI) AddNetwork(context.Context, *libcni.PluginConfig, *libcni.RuntimeConf) (cnitypes.Result, error) {
+	return &cni100.Result{CNIVersion: "1.0.0"}, nil
+}
+
+func (fakeCNI) DelNetwork(context.Context, *libcni.PluginConfig, *libcni.RuntimeConf) error {
+	return nil
+}

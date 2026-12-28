@@ -177,6 +177,16 @@ var _ = Describe("PodManager", func() {
 			Expect(found).To(BeFalse())
 		})
 
+		It("should return prepared devices as kubelet plugin devices", func() {
+			Expect(pm.Set(podUID, claimUID, devices)).To(Succeed())
+			Expect(pm.UpdatePreparedDeviceNetworkData(devices[0], &resourceapi.NetworkDeviceData{InterfaceName: "net1"}, 1)).To(Succeed())
+
+			kubeletDevices := pm.ToKubeletPluginDevices(devices)
+			Expect(kubeletDevices).To(HaveLen(2))
+			Expect(kubeletDevices[0].DeviceName).To(Equal("test-device"))
+			Expect(kubeletDevices[0].Metadata.NetworkData.InterfaceName).To(Equal("net1"))
+		})
+
 		It("should overwrite existing devices when setting again", func() {
 			// Set initial devices
 			err := pm.Set(podUID, claimUID, devices)

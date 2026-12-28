@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"sync"
@@ -27,6 +28,7 @@ import (
 	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/dynamic-resource-allocation/kubeletplugin"
 	"k8s.io/klog/v2"
+	"k8s.io/klog/v2/textlogger"
 	drapbv1 "k8s.io/kubelet/pkg/apis/dra/v1beta1"
 	"k8s.io/kubernetes/pkg/kubelet/checkpointmanager"
 	ctrlclientfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -362,6 +364,37 @@ var _ = Describe("NRI Plugin", func() {
 			Return(nil)
 
 		Expect(plugin.StopPodSandbox(ctx, pod)).To(Succeed())
+	})
+
+	It("detaches while the runner updates the same device", func() {
+		prepared := types.PreparedDevices{
+			&types.PreparedDevice{
+				IfName:             "vfnet0",
+				NetAttachDefConfig: `{"type":"sriov","name":"net1"}`,
+				PciAddress:         "0000:00:00.1",
+				PodUID:             pod.Uid,
+			},
+		}
+		Expect(podManager.Set(k8stypes.UID(pod.Uid), k8stypes.UID("claim-1"), prepared)).To(Succeed())
+		mockCNI.EXPECT().
+			DetachNetwork(gomock.Any(), pod, "/proc/123/ns/net", prepared[0]).
+			Return(nil).
+			Times(50)
+		// Formatting the log lines reads the device; the output is dropped.
+		logCtx := klog.NewContext(ctx, textlogger.NewLogger(textlogger.NewConfig(textlogger.Output(io.Discard))))
+
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			defer GinkgoRecover()
+			for i := range 50 {
+				data := &resourceapi.NetworkDeviceData{InterfaceName: "net1"}
+				Expect(podManager.UpdatePreparedDeviceNetworkData(prepared[0], data, uint64(i+1))).To(Succeed())
+			}
+		})
+		for range 50 {
+			Expect(plugin.StopPodSandbox(logCtx, pod)).To(Succeed())
+		}
+		wg.Wait()
 	})
 
 	It("handles pod without network namespace in RunPodSandbox", func() {

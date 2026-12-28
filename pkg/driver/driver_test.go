@@ -3,6 +3,7 @@ package driver
 import (
 	"context"
 	"fmt"
+	"sync"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -13,6 +14,9 @@ import (
 	k8stypes "k8s.io/apimachinery/pkg/types"
 	metadatav1alpha1 "k8s.io/dynamic-resource-allocation/api/metadata/v1alpha1"
 	"k8s.io/dynamic-resource-allocation/kubeletplugin"
+	drapbv1 "k8s.io/kubelet/pkg/apis/dra/v1beta1"
+	cdiapi "tags.cncf.io/container-device-interface/pkg/cdi"
+	cdispec "tags.cncf.io/container-device-interface/specs-go"
 
 	"github.com/k8snetworkplumbingwg/dra-driver-sriov/pkg/cdi"
 	"github.com/k8snetworkplumbingwg/dra-driver-sriov/pkg/consts"
@@ -133,6 +137,49 @@ var _ = Describe("Driver", func() {
 			res, _ := d.prepareResourceClaim(context.Background(), new(int), claim)
 			Expect(res.Err).To(HaveOccurred())
 			Expect(res.Err.Error()).To(ContainSubstring("claim not yet allocated"))
+		})
+	})
+
+	Context("already prepared claim", func() {
+		It("returns the recorded network data while the NRI runner updates it", func(ctx SpecContext) {
+			cfg := &types.Config{Flags: &types.Flags{KubeletPluginsDirectoryPath: GinkgoT().TempDir()}}
+			pm, err := podmanager.NewPodManager(cfg)
+			Expect(err).ToNot(HaveOccurred())
+			handler, err := cdi.NewHandler(GinkgoT().TempDir())
+			Expect(err).ToNot(HaveOccurred())
+			d := &Driver{podManager: pm, cdi: handler}
+
+			claim := &resourceapi.ResourceClaim{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "rc", UID: k8stypes.UID("rc-uid")}}
+			claim.Status.ReservedFor = []resourceapi.ResourceClaimConsumerReference{{UID: k8stypes.UID("pod-uid")}}
+			claim.Status.Allocation = &resourceapi.AllocationResult{}
+			device := &types.PreparedDevice{
+				ClaimNamespacedName: kubeletplugin.NamespacedObject{UID: claim.UID},
+				Device:              drapbv1.Device{DeviceName: "vf0"},
+				ContainerEdits:      &cdiapi.ContainerEdits{ContainerEdits: &cdispec.ContainerEdits{Env: []string{"TEST=1"}}},
+			}
+			Expect(pm.Set("pod-uid", claim.UID, types.PreparedDevices{device})).To(Succeed())
+
+			var wg sync.WaitGroup
+			wg.Go(func() {
+				defer GinkgoRecover()
+				for i := range 20 {
+					Expect(pm.UpdatePreparedDeviceNetworkData(device, &resourceapi.NetworkDeviceData{InterfaceName: fmt.Sprintf("net%d", i)}, uint64(i+1))).To(Succeed())
+				}
+			})
+			for range 20 {
+				res, _ := d.prepareResourceClaim(ctx, new(int), claim)
+				Expect(res.Err).ToNot(HaveOccurred())
+				Expect(res.Devices).To(HaveLen(1))
+				if networkData := res.Devices[0].Metadata.NetworkData; networkData != nil {
+					Expect(networkData.InterfaceName).To(HavePrefix("net"))
+				}
+			}
+			wg.Wait()
+
+			res, _ := d.prepareResourceClaim(ctx, new(int), claim)
+			Expect(res.Err).ToNot(HaveOccurred())
+			Expect(res.Devices).To(HaveLen(1))
+			Expect(res.Devices[0].Metadata.NetworkData.InterfaceName).To(Equal("net19"))
 		})
 	})
 
