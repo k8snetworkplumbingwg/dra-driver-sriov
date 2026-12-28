@@ -313,6 +313,120 @@ var _ = Describe("Host", func() {
 				Expect(linkType).To(BeEmpty())
 			})
 		})
+
+		Context("GetVdpaType", func() {
+			It("should return 'vhost' when the vdpa device is bound to vhost_vdpa", func() {
+				fs.Dirs = []string{
+					"sys/bus/pci/devices/0000:01:00.1",
+					"sys/bus/pci/devices/0000:01:00.1/vdpa0",
+				}
+				fs.Symlinks = map[string]string{
+					"sys/bus/pci/devices/0000:01:00.1/vdpa0/driver": "../../../../../bus/vdpa/drivers/vhost_vdpa",
+				}
+				tearDown = fs.Use()
+
+				Expect(h.GetVdpaType("0000:01:00.1")).To(Equal(consts.VdpaTypeVhost))
+			})
+
+			It("should return 'virtio' when the vdpa device is bound to virtio_vdpa", func() {
+				fs.Dirs = []string{
+					"sys/bus/pci/devices/0000:01:00.1",
+					"sys/bus/pci/devices/0000:01:00.1/vdpa0",
+				}
+				fs.Symlinks = map[string]string{
+					"sys/bus/pci/devices/0000:01:00.1/vdpa0/driver": "../../../../../bus/vdpa/drivers/virtio_vdpa",
+				}
+				tearDown = fs.Use()
+
+				Expect(h.GetVdpaType("0000:01:00.1")).To(Equal(consts.VdpaTypeVirtio))
+			})
+
+			It("should detect a vdpa device with a caller-chosen name by its driver", func() {
+				fs.Dirs = []string{
+					"sys/bus/pci/devices/0000:01:00.1",
+					"sys/bus/pci/devices/0000:01:00.1/foo",
+				}
+				fs.Symlinks = map[string]string{
+					"sys/bus/pci/devices/0000:01:00.1/foo/driver": "../../../../../bus/vdpa/drivers/vhost_vdpa",
+				}
+				tearDown = fs.Use()
+
+				Expect(h.GetVdpaType("0000:01:00.1")).To(Equal(consts.VdpaTypeVhost))
+			})
+
+			It("should skip children bound to non-vdpa drivers", func() {
+				fs.Dirs = []string{
+					"sys/bus/pci/devices/0000:01:00.1",
+					"sys/bus/pci/devices/0000:01:00.1/physfn",
+					"sys/bus/pci/devices/0000:01:00.1/vdpa0",
+				}
+				fs.Symlinks = map[string]string{
+					"sys/bus/pci/devices/0000:01:00.1/physfn/driver": "../../../../../bus/pci/drivers/mlx5_core",
+					"sys/bus/pci/devices/0000:01:00.1/vdpa0/driver":  "../../../../../bus/vdpa/drivers/virtio_vdpa",
+				}
+				tearDown = fs.Use()
+
+				Expect(h.GetVdpaType("0000:01:00.1")).To(Equal(consts.VdpaTypeVirtio))
+			})
+
+			It("should return empty string when the vdpa device has no bound driver", func() {
+				fs.Dirs = []string{
+					"sys/bus/pci/devices/0000:01:00.1",
+					"sys/bus/pci/devices/0000:01:00.1/vdpa0",
+				}
+				tearDown = fs.Use()
+
+				Expect(h.GetVdpaType("0000:01:00.1")).To(BeEmpty())
+			})
+
+			It("should return empty string when the bound driver is unknown", func() {
+				fs.Dirs = []string{
+					"sys/bus/pci/devices/0000:01:00.1",
+					"sys/bus/pci/devices/0000:01:00.1/vdpa0",
+				}
+				fs.Symlinks = map[string]string{
+					"sys/bus/pci/devices/0000:01:00.1/vdpa0/driver": "../../../../../bus/vdpa/drivers/some_other_vdpa",
+				}
+				tearDown = fs.Use()
+
+				Expect(h.GetVdpaType("0000:01:00.1")).To(BeEmpty())
+			})
+
+			It("should return empty string when the VF exposes no vdpa device", func() {
+				fs.Dirs = []string{
+					"sys/bus/pci/devices/0000:01:00.1",
+				}
+				tearDown = fs.Use()
+
+				Expect(h.GetVdpaType("0000:01:00.1")).To(BeEmpty())
+			})
+
+			It("should return empty string when the PCI device directory does not exist", func() {
+				tearDown = fs.Use()
+
+				Expect(h.GetVdpaType("0000:01:00.1")).To(BeEmpty())
+			})
+		})
+
+		Context("GetIBPKey", func() {
+			It("should return the default pkey reported by sriovnet", func() {
+				hTest := host.NewHostForTest(nil, &host.FakeSriovnetProvider{DefaultPKey: "0x7fff\n"})
+
+				Expect(hTest.GetIBPKey("0000:02:00.1")).To(Equal("0x7fff"))
+			})
+
+			It("should return empty string when the pkey lookup fails", func() {
+				hTest := host.NewHostForTest(nil, &host.FakeSriovnetProvider{DefaultPKeyError: fmt.Errorf("no InfiniBand port")})
+
+				Expect(hTest.GetIBPKey("0000:02:00.1")).To(BeEmpty())
+			})
+
+			It("should return empty string when the device has no default pkey", func() {
+				hTest := host.NewHostForTest(nil, &host.FakeSriovnetProvider{DefaultPKey: ""})
+
+				Expect(hTest.GetIBPKey("0000:02:00.1")).To(BeEmpty())
+			})
+		})
 	})
 
 	Describe("Topology Functions", func() {
